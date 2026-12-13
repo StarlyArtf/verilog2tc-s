@@ -13,6 +13,13 @@ LOAD_Y, STORE_Y = -12, -10
 NATIVE = {"ram", "load_port", "store_port", "pipelined_load_port"}
 
 
+class WritePort(NamedTuple):
+    """One byte-aligned native store port carved from a Yosys write port."""
+    cell: str
+    offset: int
+    width: int
+
+
 @lru_cache(maxsize=1)
 def physical_bytes():
     """Total physical memory, independent of current free memory."""
@@ -57,6 +64,148 @@ class RamConfig(NamedTuple):
         little = number("tc_little_endian", 1)
         require(little in (0, 1), "tc_little_endian must be 0 or 1")
         return cls(int(mode == "DRAM"), latency, little)
+
+
+def _bits_for(value, width):
+    return ["1" if value & (1 << bit) else "0" for bit in range(width)]
+
+
+def _enable_conditions(mapper, bit):
+    """Return signal bits that are true whenever a write-enable bit is true."""
+    conditions = set()
+    seen = set()
+
+    def walk(value):
+        if not isinstance(value, int):
+            return
+        if value in seen:
+            return
+        seen.add(value)
+        producer = mapper.bit_to_cell.get(value)
+        if producer is None:
+            conditions.add(value)
+            return
+        _, cell = producer
+        kind = cell["type"]
+        connections = cell["connections"]
+        if kind == "$mux":
+            select = connections.get("S", [])
+            active = connections.get("B", [])
+            if len(select) == 1 and isinstance(select[0], int):
+                conditions.add(select[0])
+            if len(active) == 1:
+                walk(active[0])
+            return
+        if kind in {"$and", "$logic_and"}:
+            for pin in ("A", "B"):
+                operands = connections.get(pin, [])
+                if len(operands) == 1:
+                    walk(operands[0])
+            return
+        if kind == "$reduce_and":
+            for operand in connections.get("A", []):
+                walk(operand)
+            return
+        conditions.add(value)
+
+    walk(bit)
+    return frozenset(conditions)
+
+
+def _active_write_bits(mapper, bits, conditions):
+    """Strip enable-guarded value/address muxes whose false branch is inert."""
+    result = []
+
+    def unwrap(value):
+        if not isinstance(value, int):
+            result.append(value)
+            return
+        producer = mapper.bit_to_cell.get(value)
+        if producer is not None:
+            _, cell = producer
+            if cell["type"] == "$mux":
+                select = cell["connections"].get("S", [])
+                active = cell["connections"].get("B", [])
+                outputs = cell["connections"].get("Y", [])
+                if (len(select) == 1 and select[0] in conditions
+                        and value in outputs and len(active) == len(outputs)):
+                    unwrap(active[outputs.index(value)])
+                    return
+        result.append(value)
+
+    for bit in bits:
+        unwrap(bit)
+    return result
+
+
+def _shared_write_enables(mapper, writes):
+    """Gate a contiguous mask bus once when every port shares one enable."""
+    if len(writes) < 2:
+        return [None] * len(writes)
+    conditions = [
+        _enable_conditions(mapper, mapper.cells[port.cell]["connections"]["EN"][port.offset])
+        for port in writes
+    ]
+    common = set.intersection(*(set(item) for item in conditions))
+    if len(common) != 1:
+        return [None] * len(writes)
+    common_bit = next(iter(common))
+    unique = []
+    for item in conditions:
+        remaining = set(item) - common
+        if len(remaining) != 1:
+            return [None] * len(writes)
+        unique.append(next(iter(remaining)))
+    if not all(isinstance(bit, int) for bit in unique):
+        return [None] * len(writes)
+    if unique != list(range(unique[0], unique[0] + len(unique))):
+        return [None] * len(writes)
+
+    graph = mapper.g
+    shared = mapper.resolve_bits([common_bit], 1)
+    mask = mapper.resolve_bits(unique, len(unique))
+    gated = graph.switch(shared, mask, bits=len(unique))
+    return [graph.slice(gated, index, 1) for index in range(len(unique))]
+
+
+def _write_chunks(name, cell_name, write, width):
+    """Group equal write enables into byte-aligned native store-port widths.
+
+    Yosys emits one EN bit per data bit. A byte or word mask therefore appears
+    as repeated enable bits separated by constant-zero bits. Keeping those
+    ranges intact lets the native RAM update only the selected bytes.
+    """
+    enable = write["connections"]["EN"]
+    if len(enable) != width:
+        raise ValueError(f"RAM {name}: inconsistent write enable width")
+
+    runs = []
+    for start in range(0, width, 8):
+        block = enable[start:start + 8]
+        token = block[0]
+        if any(bit != token for bit in block):
+            raise ValueError(
+                f"RAM {name}: write mask at bits {start + 7}:{start} is not "
+                "byte-aligned; per-bit masked writes are unsupported"
+            )
+        if token == "0":
+            continue
+        if token in {"x", "z"}:
+            raise ValueError(f"RAM {name}: unknown write enable at bits {start + 7}:{start}")
+        if runs and runs[-1][1] + runs[-1][2] == start and runs[-1][0] == token:
+            runs[-1] = (token, runs[-1][1], runs[-1][2] + 8)
+        else:
+            runs.append((token, start, 8))
+
+    chunks = []
+    for _, offset, length in runs:
+        remaining = length
+        while remaining:
+            chunk_width = max(width for width in WIDTHS if width <= remaining)
+            chunks.append(WritePort(cell_name, offset, chunk_width))
+            offset += chunk_width
+            remaining -= chunk_width
+    return chunks
 
 
 def pipeline_outputs(mapper, name, reads, latency):
@@ -149,34 +298,38 @@ def memory_ports(mapper):
             for idx, (_, cell) in zip(ids, writes):
                 mask = int(cell["parameters"].get("PRIORITY_MASK") or "0", 2)
                 require(mask.bit_length() <= idx, "invalid write priority mask")
-        for _, write in writes:
+        write_ports = []
+        for cell_name, write in writes:
             require(all(int(write["parameters"][k], 2) == 1 for k in ("CLK_ENABLE", "CLK_POLARITY")),
                     "requires a positive-edge clocked write")
             wr = write["connections"]
-            require(len(wr["EN"]) == width and len(set(wr["EN"])) == 1,
-                    "per-bit or byte write masks are unsupported")
             require(len(wr["CLK"]) == 1 and wr["CLK"][0] in
                     {p["bits"][0] for p in mapper.mod["ports"].values()
                      if p["direction"] == "input" and len(p["bits"]) == 1},
                     "write clock must be a direct scalar input")
+            write_ports.extend(_write_chunks(name, cell_name, write, width))
             mapper.clock_bits.update(wr["CLK"])
         for _, port in reads + writes:
             require(len(port["connections"]["DATA"]) == width, "inconsistent data width")
         outputs = pipeline_outputs(mapper, name, reads, config.latency)
-        result.append((name, width, depth, outputs, [w for w, _ in writes], config))
+        result.append((name, width, depth, outputs, write_ports, config))
     return result
 
 
 def wire_memories(mapper, memories):
     graph = mapper.g
     pending = []
+    origin_nodes = defaultdict(list)
+    address_bases = {}
     # Allocate every read result before resolving addresses or write feedback.
     for name, width, depth, outputs, writes, config in memories:
         capacity = depth * (width // 8)
         count = max(1, capacity // BANK_BYTES)
         size = capacity // count
         reads = list(outputs)
-        single = len(reads) == len(writes) == 1 and config == RamConfig()
+        single = (len(reads) == len(writes) == 1 and config == RamConfig()
+                  and writes[0].offset == 0 and writes[0].width == width)
+        keys = [("read", cell) for cell in reads] + [("write", port) for port in writes]
         nodes = defaultdict(list)
         for bank in range(count):
             label = name if count == 1 else f"{name}[{bank}]"
@@ -186,37 +339,74 @@ def wire_memories(mapper, memories):
                 # Ports use relative IDs, stable after pruning the entire group.
                 settings = [size, len(reads), len(writes), *config.extra()]
                 owner = graph._add("sram_bank", width, [], settings, label=label)
-            for index, cell in enumerate(reads + writes, 1):
-                reading = cell in outputs
+            for index, key in enumerate(keys, 1):
+                reading = key[0] == "read"
+                port = key[1]
+                port_width = width if reading else port.width
                 settings = [index, config.latency] if reading and config.latency else [index]
                 node = owner if single else graph._add(
-                    "sram_read" if reading else "sram_write", width, [], settings)
-                nodes[cell].append(node)
-        for cell, ports in nodes.items():
-            reading = cell in outputs
+                    "sram_read" if reading else "sram_write", port_width, [], settings)
+                nodes[key].append(node)
+        for cell in outputs:
+            ports = nodes[("read", cell)]
             selectors = []
-            if reading:
-                # Reserve muxes now so an address may depend on another read result.
-                level = ports
-                while len(level) > 1:
-                    level = [graph._add("mux_word", width, [-1, a, b])
-                             for a, b in zip(level[::2], level[1::2])]
-                    selectors.append(level)
-                mapper._register_output_bits(outputs[cell], level[0])
-                mapper.cell_out_node[cell] = level[0]
+            # Reserve muxes now so an address may depend on another read result.
+            level = ports
+            while len(level) > 1:
+                level = [graph._add("mux_word", width, [-1, a, b])
+                         for a, b in zip(level[::2], level[1::2])]
+                selectors.append(level)
+            mapper._register_output_bits(outputs[cell], level[0])
+            mapper.cell_out_node[cell] = level[0]
+            pending.append((ports, ("read", cell), name, width, depth,
+                            mapper.cells[cell]["connections"], True, selectors, config.latency,
+                            config, False, None))
+        enable_overrides = _shared_write_enables(mapper, writes)
+        for port, enable_override in zip(writes, enable_overrides, strict=True):
+            ports = nodes[("write", port)]
+            pending.append((ports, ("write", port), name, width, depth,
+                            mapper.cells[port.cell]["connections"], False, [], config.latency,
+                            config, not single, enable_override))
+
+        for key, ports in nodes.items():
+            cell = key[1] if key[0] == "read" else key[1].cell
             mapper.mapped_cells.add(cell)
-            mapper._record_origin(cell, tuple(ports))
-            pending.append((ports, name, width, depth, mapper.cells[cell]["connections"],
-                            reading, selectors, config.latency))
-    for ports, name, width, depth, pins, reading, selectors, latency in pending:
+            origin_nodes[cell].extend(ports)
+
+    for cell, nodes in origin_nodes.items():
+        mapper._record_origin(cell, tuple(nodes))
+
+    for (ports, key, name, width, depth, pins, reading, selectors, latency,
+         config, unwrap, enable_override) in pending:
         shift = (width // 8).bit_length() - 1
         address_bits = (depth - 1).bit_length()
         bits = pins["ADDR"]
+        conditions = frozenset()
+        if not reading:
+            conditions = _enable_conditions(mapper, pins["EN"][key[1].offset])
+        if unwrap:
+            bits = _active_write_bits(mapper, bits, conditions)
         if any(b != "0" for b in bits[address_bits:]):
             raise ValueError(f"RAM {name}: address exceeds declared depth")
-        enable = graph.const(1, 1) if reading else mapper.resolve_bits(pins["EN"][:1], 1)
-        raw = ["0"] * shift + bits[:address_bits]
-        address = mapper.resolve_bits(raw[:32], 32)
+        port = None if reading else key[1]
+        if port is None:
+            byte_offset = 0
+            enable = graph.const(1, 1)
+        else:
+            byte_offset = port.offset // 8
+            if not config.little:
+                byte_offset = width // 8 - byte_offset - port.width // 8
+            enable = (enable_override if enable_override is not None else
+                      mapper.resolve_bits([pins["EN"][port.offset]], 1))
+        raw = _bits_for(byte_offset, shift) + bits[:address_bits]
+        base_key = (name, tuple(bits[:address_bits]))
+        base_address = address_bases.get(base_key)
+        if base_address is None:
+            base_raw = _bits_for(0, shift) + bits[:address_bits]
+            base_address = mapper.resolve_bits(base_raw[:32], 32)
+            address_bases[base_key] = base_address
+        address = (base_address if not byte_offset else
+                   graph.orw(base_address, graph.const(byte_offset, 32), 32))
         if len(ports) > 1:
             high_width = (len(ports) - 1).bit_length()
             high = mapper.resolve_bits(raw[32:] or ["0"], high_width)
@@ -228,7 +418,11 @@ def wire_memories(mapper, memories):
                     for mux in level:
                         graph.nodes[mux]["inputs"][0] = select
         if not reading:
-            data = mapper.resolve_bits(pins["DATA"], width)
+            data_bits = pins["DATA"]
+            if unwrap:
+                data_bits = _active_write_bits(mapper, data_bits, conditions)
+            data = mapper.resolve_bits(data_bits[port.offset:port.offset + port.width],
+                                       port.width)
         for index, node in enumerate(ports):
             we = enable
             if len(ports) > 1 and not reading:
