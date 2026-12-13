@@ -223,6 +223,9 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
         retries = [(2, 1), (3, 2), (4, 3)]
         if config.effort == "thorough":
             retries.insert(0, (1, 1))
+        # Keep consumer clustering for one more widening step. Switching
+        # to source order can congest the same cut even at larger gaps.
+        retries.append((5, 4))
         schedule = [(gap, True) for gap in retries] + schedule[-2:]
     else:
         pitches = []
