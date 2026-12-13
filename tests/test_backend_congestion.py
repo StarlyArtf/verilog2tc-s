@@ -26,7 +26,7 @@ class DecoderBackends(unittest.TestCase):
     def test_canvas_planning_depends_on_real_target(self):
         graph, _ = map_yosys_to_tc(*run_yosys_to_json(self.files, "Decoder"))
         recognition = recognize(graph)
-        config = ConfigResolver.resolve(mode="constructive").config
+        config = ConfigResolver.resolve(mode="channels").config
         folded = schematic_plan(graph, recognition, config)
         self.assertFalse(folded.canvas_trials[0]["fits"])
         selected = next(t for t in folded.canvas_trials if t.get("selected"))
@@ -40,7 +40,7 @@ class DecoderBackends(unittest.TestCase):
         self.assertIsNone(flat.canvas_trials[0]["row_limit"])
 
     def test_independent_exports_and_equivalence(self):
-        for mode in ("constructive", "topology"):
+        for mode in ("channels", "topology"):
             with self.subTest(mode=mode), TemporaryDirectory() as tmp:
                 stats = compile_verilog_to_tc(
                     self.files, str(Path(tmp) / mode), layout=mode, fallback="strict",
@@ -76,7 +76,7 @@ class SharedRoutingTests(unittest.TestCase):
             g.cc_output(source, 1, f"o{i}")
         with patch.object(MazeRouter, "route_all") as route:
             with self.assertRaisesRegex(RoutingFailure, "overflow"):
-                route_and_emit(g, layout="constructive", fallback="strict", verbose=False)
+                route_and_emit(g, layout="channels", reserve_tracks=True, fallback="strict", verbose=False)
         route.assert_not_called()
 
     def run_fault(self, fail_repairs=False, iterations=2):

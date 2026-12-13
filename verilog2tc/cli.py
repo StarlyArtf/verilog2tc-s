@@ -6,7 +6,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -14,7 +13,7 @@ from collections import Counter
 
 from .equivalence import verify_against_iverilog
 from .tc_config_resolver import ConfigResolver, ResolvedConfig
-from .tc_layout_config import LayoutConfig
+from .tc_layout_config import HIERARCHY_MODES, LAYOUT_MODES, LayoutConfig
 from .tc_layout_debug import write_debug
 from .tc_hierarchical import export_hierarchy
 from .tc_route import route_and_emit
@@ -44,6 +43,8 @@ def compile_verilog_to_tc(
     target: str = "foundry",
     pins: str | None = None,
     export_pins: str | None = None,
+    reserve_tracks: bool = False,
+    opt_level: int = 2,
 ) -> dict:
     if verbose:
         print(f"[1/4] Yosys word-level elaboration: {', '.join(verilog_files)}")
@@ -51,7 +52,7 @@ def compile_verilog_to_tc(
 
     if verbose:
         print(f"[2/4] Tech-mapping module '{top}' -> native TC primitives...")
-    tc_ir, clock_ports = map_yosys_to_tc(yosys_json, top)
+    tc_ir, clock_ports = map_yosys_to_tc(yosys_json, top, opt_level=opt_level)
     kind_counts = Counter(n["kind"] for n in tc_ir.nodes if n["kind"] != DECODER_PIN)
     if verbose:
         summary = ", ".join(f"{k}:{v}" for k, v in sorted(kind_counts.items()))
@@ -80,6 +81,8 @@ def compile_verilog_to_tc(
             debug["config_metadata"] = config_metadata
         debug["wide_report"] = tc_ir.wide_report
         diagnostics.mkdir(parents=True, exist_ok=True)
+        (diagnostics / "optimizer.json").write_text(
+            json.dumps(tc_ir.optimizer_report, indent=2) + "\n", encoding="utf-8")
         (diagnostics / "yosys.json").write_text(
             json.dumps(yosys_json, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -93,6 +96,7 @@ def compile_verilog_to_tc(
             description=description or f"Compiled from Verilog module {top} by verilog2tc",
             verbose=verbose, layout=layout, config=layout_config, debug=debug,
             topology_feedback=topology_feedback, fallback=fallback, target=target,
+            **({"reserve_tracks": True} if reserve_tracks else {}),
             **({"locked_pins": locked_pins} if pins else {}),
         )
         stats["hierarchy"] = "flat"
@@ -147,6 +151,7 @@ def compile_verilog_to_tc(
     stats["clock_ports"] = sorted(clock_ports)
     stats["kind_counts"] = dict(kind_counts)
     stats["wide_report"] = tc_ir.wide_report
+    stats["optimizer"] = tc_ir.optimizer_report
     if verbose:
         if expansion := stats.get("canvas", {}).get("pin_expansion"):
             print(f"      Pin columns expanded by {expansion['left']} slots left, "
@@ -164,8 +169,6 @@ def compile_verilog_to_tc(
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] == "pipeline":
-        return _pipeline_main(argv[1:])
     if argv and argv[0] == "reroute":
         from .structured_routing import main as reroute
         reroute(argv[1:], prog="verilog2tc reroute")
@@ -182,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="verilog2tc",
         description="Compile Verilog RTL into Turing Complete v16 components or architecture boards (circuit.data).",
-        epilog="Other commands: pipeline --help, reroute --help, compact --help, compact-topology --help.",
+        epilog="Other commands: reroute --help, compact --help, compact-topology --help.",
     )
     ap.add_argument("verilog", nargs="+", help="Input Verilog (.v/.sv) file(s)")
     ap.add_argument("-t", "--top", default=None, help="Top module name (default: auto-detect)")
@@ -190,8 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-d", "--desc", default="", help="Custom component description in Turing Complete")
     ap.add_argument("-v", "--verify", action="store_true", help="Verify equivalence against Icarus Verilog")
     ap.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
-    ap.add_argument("-l", "--layout", choices=("semantic", "topology", "constructive", "auto", "maze", "channels", "pcl", "blackbox", "blackbox-extreme"),
-                    help="Placement and routing strategy (default: auto, semantic for hierarchy). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Blackbox packs for area with external I/O rails. Experimental blackbox-extreme ignores component bodies.")
+    ap.add_argument("-O", "--opt-level", type=int, choices=(0, 1, 2), default=2,
+                    help="TC optimization: 0 baseline, 1 local simplification, 2 global sharing and wide slices")
+    ap.add_argument("-l", "--layout", choices=LAYOUT_MODES, default="auto",
+                    help="Placement and routing strategy (default: auto). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Blackbox packs for area with external I/O rails. Experimental blackbox-extreme ignores component bodies.")
     ap.add_argument("--fallback", choices=("strict", "local", "adaptive"),
                     help="Flat export recovery: same backend only, local repair, or backend switch")
     ap.add_argument("-s", "--layout-style", choices=("readable", "compact", "hierarchical"),
@@ -210,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hierarchy", choices=("flat", "preserve"), default="flat",
                     help="Flatten RTL (default) or preserve instances in a package named after the top module")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
+    ap.add_argument("--reserve-tracks", action="store_true",
+                    help="Reserve channel tracks for reroute and compact (-l channels --debug)")
     ap.add_argument("--pins", help="Keep Foundry pin rows from JSON or circuit.data, expand outward as needed (mode: fixed locks X too)")
     ap.add_argument("--export-pins", help="Save flat Foundry exterior slots to a new JSON file")
     ap.add_argument("--layout-seed", type=int, help="Deterministic seed for stable component IDs")
@@ -222,8 +229,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-q", "--quiet", action="store_true", help="Reduce log output")
     args = ap.parse_args(argv)
     preserve = args.hierarchy == "preserve"
-    if args.layout is None:
-        args.layout = "semantic" if preserve else "auto"
     if args.debug:
         args.layout_debug = args.routing_debug = args.export_svg = True
 
@@ -245,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cycles < 1:
             raise ValueError("--cycles must be positive")
         topology_feedback = args.layout in {"auto", "topology"} and not preserve
+        if args.reserve_tracks and (preserve or args.layout != "channels"):
+            raise ValueError("--reserve-tracks requires -l channels --hierarchy flat")
         if preserve:
             if args.pins or args.export_pins:
                 raise ValueError("Pin maps require --hierarchy flat")
@@ -258,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             layout=args.layout, layout_config=config, layout_debug=args.layout_debug,
             routing_debug=args.routing_debug, export_svg=args.export_svg, debug_dir=args.debug_dir,
             config_metadata=resolved, topology_feedback=topology_feedback, fallback=args.fallback,
-            target=args.target, pins=args.pins, export_pins=args.export_pins,
+            reserve_tracks=args.reserve_tracks, opt_level=args.opt_level, target=args.target, pins=args.pins, export_pins=args.export_pins,
         )
     except (ValueError, TypeError, AssertionError, RuntimeError, OSError) as error:
         print(f"verilog2tc: {error}", file=sys.stderr)
@@ -267,88 +274,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 
-def _pipeline_main(argv: list[str]) -> int:
-    from .structured_routing import run as reroute
-    from .tc_channel_compaction import run as compact
-
-    parser = argparse.ArgumentParser(
-        prog="verilog2tc pipeline",
-        description="Compile with Constructive layout, reroute on fixed anchors, and compact empty channels.",
-    )
-    parser.add_argument("verilog", nargs="+", help="Input Verilog (.v/.sv) file(s)")
-    parser.add_argument("-o", "--output", type=Path, required=True, help="New output directory")
-    parser.add_argument("-t", "--top", help="Top module name (default: auto-detect)")
-    parser.add_argument("-v", "--verify", action="store_true", help="Verify the final circuit against Icarus Verilog")
-    parser.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
-    parser.add_argument("-c", "--layout-config", type=Path, help="JSON configuration for layout and rerouting")
-    parser.add_argument("-s", "--layout-style", choices=("readable", "compact", "hierarchical"),
-                        help="Constructive layout objective (default: readable)")
-    parser.add_argument("--objective", choices=("readable", "balanced", "compact"))
-    parser.add_argument("--organization", choices=("adaptive", "flat", "hierarchical"))
-    parser.add_argument("--signal-organization",
-                        choices=("adaptive", "component_driven", "backbone_driven"))
-    parser.add_argument("--effort", choices=("fast", "normal", "thorough"))
-    parser.add_argument("--layout-seed", type=int, help="Override the configured layout seed")
-    parser.add_argument("-x", "--keep-x", type=int, default=6, help="Horizontal channel slack (default: 6)")
-    parser.add_argument("-y", "--keep-y", type=int, default=4, help="Vertical channel slack (default: 4)")
-    args = parser.parse_args(argv)
-    stage = "setup"
-
-    try:
-        if args.cycles < 1:
-            raise ValueError("--cycles must be positive")
-        keep = (args.keep_x, args.keep_y)
-        if min(keep) < 2:
-            raise ValueError("--keep-x and --keep-y must each be at least 2")
-        resolved = ConfigResolver.resolve(
-            mode="constructive",
-            json_path=args.layout_config,
-            cli_overrides={
-                "objective": args.objective,
-                "organization": args.organization,
-                "signal_organization": args.signal_organization,
-                "effort": args.effort,
-                "seed": args.layout_seed,
-                "layout_style": args.layout_style,
-            },
-        )
-        ConfigResolver.record_mode_usage(resolved, "constructive")
-        config = resolved.config
-        if args.output.exists():
-            raise FileExistsError(f"Choose a new pipeline output directory: {args.output}")
-        args.output.mkdir(parents=True, exist_ok=False)
-        compiled = args.output / "01_compiled"
-        routed = args.output / "02_rerouted"
-        compacted = args.output / "03_compacted"
-
-        stage = "compile"
-        stats = compile_verilog_to_tc(
-            verilog_files=args.verilog, output_path=str(compiled), top_module=args.top,
-            layout="constructive", layout_config=config,
-            layout_debug=True, routing_debug=True, export_svg=True,
-            config_metadata=resolved,
-        )
-        top = stats["top_module"]
-
-        stage = "reroute"
-        reroute(Path(stats["output_path"]), routed, top=top, config=config, ablation=False)
-
-        stage = "compact"
-        compact(routed / "circuit.data", compacted, routed / "layout_debug",
-                args.verilog if args.verify else [], top, keep,
-                cycles=args.cycles, clock_ports=set(stats["clock_ports"]))
-        final = args.output / "circuit.data"
-        shutil.copyfile(compacted / "circuit.data", final)
-    except (ValueError, TypeError, AssertionError, RuntimeError, OSError) as error:
-        print(f"verilog2tc pipeline ({stage}): {error}", file=sys.stderr)
-        return 1
-    print(f"Final circuit: {final}")
-    return 0
-
-
 def _compile_hierarchy(args, config):
-    if args.layout in {"maze", "pcl", "blackbox", "blackbox-extreme"}:
-        raise ValueError("--hierarchy preserve uses channel routing for chip pins")
+    if args.layout not in HIERARCHY_MODES:
+        raise ValueError("--hierarchy preserve supports auto, channels and topology")
     if args.layout_debug or args.routing_debug or args.export_svg:
         raise ValueError("Hierarchical packages include hierarchy.json; flat-layout debug flags require a flat export")
     output = Path(args.output).resolve()
@@ -361,10 +289,10 @@ def _compile_hierarchy(args, config):
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", top)
         export = export_hierarchy(design, top, package, name, config,
                                   top_kind=args.target,
-                                  layout_mode=args.layout)
+                                  layout_mode=args.layout, opt_level=args.opt_level)
         if args.verify:
             flat, _ = run_yosys_to_json(args.verilog, top, verbose=not args.quiet)
-            reference, _ = map_yosys_to_tc(flat, top)
+            reference, _ = map_yosys_to_tc(flat, top, opt_level=args.opt_level)
             verify_against_iverilog(args.verilog, top, reference, str(export.top_path),
                                     export.clocks, cycles=args.cycles, routed_netlist=export.graph)
             if not args.quiet:

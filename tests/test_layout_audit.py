@@ -75,7 +75,7 @@ class LayoutAuditTests(unittest.TestCase):
             base = LayoutConfig()
             cfg = replace(base, optimization=replace(base.optimization,
                 phase_time_budgets_seconds=PhaseTimeBudgets(**{phase: 1e-12})))
-            for layout in ("channels", "semantic", "maze", "topology", "constructive", "auto"):
+            for layout in ("channels", "maze", "topology", "pcl", "auto"):
                 with self.subTest(layout=layout, phase=phase), self.assertRaisesRegex(
                         RoutingFailure, phase+" time budget"):
                     route_and_emit(chain(), layout=layout, config=cfg, verbose=False)

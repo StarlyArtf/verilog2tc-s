@@ -337,7 +337,7 @@ def _public_config_document(config):
 def _worker_main(argv):
     parser = argparse.ArgumentParser(prog="layout-quality-worker")
     parser.add_argument("--case", required=True)
-    parser.add_argument("--layout", choices=("semantic", "topology"), required=True)
+    parser.add_argument("--layout", choices=("channels", "topology"), required=True)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--progress", type=Path, required=True)
@@ -485,7 +485,7 @@ def _failed_variant(
         "actual_placement_strategy": None,
         "actual_routing_strategy": None,
         "topology_completion": (
-            "not_applicable" if requested == "semantic" else "unavailable"
+            "not_applicable" if requested == "channels" else "unavailable"
         ),
         "local_fallbacks": [],
         "whole_circuit_fallback": None,
@@ -514,29 +514,29 @@ def _assemble_task_report(graph, case_dir, task_results):
 
     recognition = recognize(graph)
     variants = {}
-    semantic = task_results["semantic"]
-    sem_board = None
-    if semantic.get("board_file"):
-        sem_path = case_dir/"tasks"/"semantic"/semantic["board_file"]
-        if sem_path.exists():
-            sem_board = parse_circuit_bytes(sem_path.read_bytes())
-    if sem_board is not None and semantic.get("status") in {"ok", "partial"}:
-        variants["semantic"] = _variant(
-            graph, sem_board, semantic.get("stats", {}),
+    channels = task_results["channels"]
+    channel_board = None
+    if channels.get("board_file"):
+        channel_path = case_dir/"tasks"/"channels"/channels["board_file"]
+        if channel_path.exists():
+            channel_board = parse_circuit_bytes(channel_path.read_bytes())
+    if channel_board is not None and channels.get("status") in {"ok", "partial"}:
+        variants["channels"] = _variant(
+            graph, channel_board, channels.get("stats", {}),
             {"recognition": recognition, "topology": {}},
-            requested="semantic",
-            stage_seconds=semantic.get("layout_seconds", semantic.get("elapsed_seconds", 0)),
-            cumulative=semantic.get("elapsed_seconds", 0),
+            requested="channels",
+            stage_seconds=channels.get("layout_seconds", channels.get("elapsed_seconds", 0)),
+            cumulative=channels.get("elapsed_seconds", 0),
         )
-        variants["semantic"]["_board"] = sem_board
-        variants["semantic"]["_debug"] = {"recognition": recognition, "topology": {}}
+        variants["channels"]["_board"] = channel_board
+        variants["channels"]["_debug"] = {"recognition": recognition, "topology": {}}
     else:
-        variants["semantic"] = _failed_variant(
-            "semantic", semantic.get("failure_stage", "placement_failed"),
-            semantic.get("error", "semantic unavailable"),
-            semantic.get("elapsed_seconds", 0),
-            last_completed_stage=semantic.get("last_completed_stage"),
-            fallback_chain=semantic.get("fallback_chain", ()),
+        variants["channels"] = _failed_variant(
+            "channels", channels.get("failure_stage", "placement_failed"),
+            channels.get("error", "channels unavailable"),
+            channels.get("elapsed_seconds", 0),
+            last_completed_stage=channels.get("last_completed_stage"),
+            fallback_chain=channels.get("fallback_chain", ()),
         )
 
     topology = task_results["topology"]
@@ -634,7 +634,7 @@ def _assemble_task_report(graph, case_dir, task_results):
     return {
         "variants": variants,
         "summary": {
-            "variant_order": ["semantic", "topology", "topology_local", "topology_2d"],
+            "variant_order": ["channels", "topology", "topology_local", "topology_2d"],
             "independent_topology": bool(independent),
             "whole_circuit_fallback": variants["topology"].get(
                 "whole_circuit_fallback"
@@ -753,11 +753,11 @@ def main(argv=None):
                     name: _failed_variant(
                         name, stage, f"{type(error).__name__}: {error}"
                     )
-                    for name in ("semantic", "topology", "topology_local", "topology_2d")
+                    for name in ("channels", "topology", "topology_local", "topology_2d")
                 },
                 "summary": {
                     "variant_order": [
-                        "semantic", "topology", "topology_local", "topology_2d",
+                        "channels", "topology", "topology_local", "topology_2d",
                     ]
                 },
             }
@@ -771,7 +771,7 @@ def main(argv=None):
             }
             continue
         task_results = {}
-        for layout in ("semantic", "topology"):
+        for layout in ("channels", "topology"):
             task_dir = case_dir/"tasks"/layout
             task_dir.mkdir(parents=True, exist_ok=True)
             result_path = task_dir/"result.json"

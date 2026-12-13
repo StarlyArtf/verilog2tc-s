@@ -179,7 +179,7 @@ class TopologyIntegrationTests(unittest.TestCase):
             outputs,
         )
 
-    def test_successful_topology_candidate_precedes_semantic_fallback(self):
+    def test_successful_topology_candidate_precedes_channels_fallback(self):
         def candidate(name, score):
             return Candidate(name, {}, {}, {
                 "width": 10, "height": 10, "wire_crossings": 0,
@@ -187,7 +187,7 @@ class TopologyIntegrationTests(unittest.TestCase):
             }, {}, score)
 
         ordered = _select_candidates([
-            candidate("semantic-wide+packed+maze", 0.1),
+            candidate("balanced-columns", 0.1),
             candidate("topology-adaptive", 0.9),
         ], "topology")
         self.assertEqual(ordered[0].name, "topology-adaptive")
@@ -230,7 +230,7 @@ class TopologyIntegrationTests(unittest.TestCase):
             final = (directory / "preview.svg").read_text(encoding="utf-8")
             self.assertNotEqual(key_nets, final)
 
-    def test_topology_failure_falls_back_to_semantic(self):
+    def test_topology_failure_falls_back_to_channels(self):
         graph = chain_graph()
         debug = {}
         with patch(
@@ -241,7 +241,7 @@ class TopologyIntegrationTests(unittest.TestCase):
                 graph, layout="topology", verbose=False, debug=debug,
             )
         self.assertTrue(blob)
-        self.assertTrue(stats["layout"].startswith("semantic-"))
+        self.assertEqual(stats["search"]["selected_engine"], "channels")
         self.assertTrue(any(
             item.get("candidate") == "topology-adaptive"
             for item in debug["rejected"]

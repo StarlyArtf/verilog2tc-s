@@ -195,9 +195,10 @@ def check_port_boundaries(components, shapes, *, gaps=(2, 2)):
         positions = [components[n]["pos"] for n in ports]
         if any(components[n]["rot"] != 0 for n in ports):
             raise ValueError(f"{kind} must face into the left-to-right interface")
-        if len({x for x, _ in positions}) != 1 or any(
+        from .tc_pin_map import pin_plan
+        if pin_plan() is None and (len({x for x, _ in positions}) != 1 or any(
             a[1] >= b[1] for a, b in zip(positions, positions[1:])
-        ):
+        )):
             raise ValueError(f"{kind} grouping or bus order violated")
         left, _, right, _ = footprint_bounds(shapes[n] for n in ports)
         if kind == "cc_input":

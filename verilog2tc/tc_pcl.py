@@ -471,32 +471,6 @@ def shifted_guides(trace, offset):
                              start + along, end + along, ())
 
 
-def route_locked(router, trace, offset):
-    """Reuse PCL plans after I/O relocation, dropping obstructed reservations."""
-    started = time.perf_counter()
-    tracks = {}
-    for guide in shifted_guides(trace, offset):
-        cells = [guide.point(i) for i in range(guide.start, guide.end + 1)]
-        if any(p in router.body or p in router.pin_net for p in cells):
-            continue
-        tracks[guide.net] = guide
-        for point in cells:
-            router.reserved.setdefault(point, {})[int(guide.vertical)] = guide.net
-    router.tracks = tracks
-    sources = [p["source"] for p in trace["products"]
-               if p["planned_transport"] == "hierarchical_tree"]
-    configure_trees(router, sources, trace["spacing"]["component_gap"],
-                    trace["direction"] == "down")
-    if not router.route_all(router.options.ripup_iterations, fanout_first=True)[0]:
-        return False
-    router.refine_schematic_routes(2, net_ids=set(router.nets)-set(tracks)-set(router.cluster_plans))
-    trace["pin_lock"] = {"reserved": sorted(tracks),
-                         "blocked": sorted(trace["trunk_guides"].keys() - tracks.keys()),
-                         "seconds": round(time.perf_counter()-started, 6)}
-    record_routes(trace, router)
-    return True
-
-
 def record_routes(trace, router):
     """Report actual detailed routing, including failed guides and fallbacks."""
     trace["routed_trunks"] = sorted(router.guided_spans)
@@ -631,6 +605,9 @@ def _v1_refine_order(graph, nets, plan, choices, y, positions, rotations,
                      trunk_x, gap, banks, crossing_weight, max_rounds=1):
     started = time.perf_counter()
     bank_members = {node for bank in banks for node in bank}
+    from .tc_pin_map import pin_plan
+    if interface := pin_plan(graph):
+        bank_members.update(interface.rows)
     incident = defaultdict(set)
     for product in plan.products:
         incident[product.driver].add(product.source)
@@ -924,7 +901,11 @@ def _pack(items, desired, boxes, gap, io):
 def _tap_order(graph, plan, stages, gap, variant):
     # Back-propagate consumer pin positions, then pull consumers toward shared products.
     io = {i for i in plan.members if graph.nodes[i]["kind"] in ("cc_input", "cc_output")}
-    y = {}
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(graph)
+    y = dict(interface.rows) if interface else {}
+    if interface:
+        stages = [[i for i in stage if i not in io] for stage in stages]
     fanout = {p.source: len(p.taps) for p in plan.products}
     for stage in reversed(stages):
         desired = {}
@@ -972,7 +953,9 @@ def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
     if transport_policy == "cost":
         plan.trunks = selected_trunks
     # Rotate the entire signal field only when its native devices allow it.
-    horizontal = (variant % 2 and config.placement.allow_rotations
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(graph)
+    horizontal = (not interface and variant % 2 and config.placement.allow_rotations
                   and not any(n["kind"].startswith("sram") for n in graph.nodes))
     rot = int(horizontal)
 
@@ -1013,6 +996,15 @@ def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
             for i, members in plan.members.items()
             for part, (dx, dy) in members.items()
         }
+        if interface:
+            # Boundary ranks can also contain logic. Keep the ports outside
+            # its full footprint, including pin offsets of grouped devices.
+            left, right = min(x_.values()), max(x_.values())
+            for i, x in x_.items():
+                if i not in interface.rows:
+                    left = min(left, x + plan.boxes[i][0] - 7)
+                    right = max(right, x + plan.boxes[i][2] + 7)
+            interface.place(positions_, limits=(left, right), y_origin=0)
         return positions_, origins_
 
     lanes, assignments = assign_lanes()
@@ -1104,5 +1096,7 @@ def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
             for p in plan.products
         ],
     }
+    if interface:
+        trace["pin_lock"] = {"phase": "before_routing", "reserved": sorted(tracks), "blocked": []}
     record_routes(trace, router)
     return positions, router.export_wires(), rotations, trace

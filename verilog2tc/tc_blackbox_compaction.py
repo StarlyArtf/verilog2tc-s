@@ -163,6 +163,11 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
             for anchor, _, distance in extents:
                 separate(anchor, pin, distance)
 
+    from .tc_pin_map import pin_plan
+    if pin_plan(graph):
+        for anchors in ports.values():
+            for anchor in anchors:
+                shift[root(anchor)] = 0
     _propagate(edges, shift, shift)
     if bank is not None:
         shift = _bank_shifts(edges, shift, [root(p) for p in bank[3]], bank[2])

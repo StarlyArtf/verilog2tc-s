@@ -216,5 +216,5 @@ def evaluate_schematic(board, recognition, trace):
         "bus_trunk_reuse_ratio": trunk_length/shared_length if shared_length else 0,
         "main_component_orientation_consistency": sum(orientations)/len(orientations) if orientations else 1,
         "trial_route_retention_ratio": (trace["retained_trial_route_segments"]/trace["trial_route_segments"]
-                                        if trace["trial_route_segments"] else None),
+                                        if trace.get("trial_route_segments") else None),
     }

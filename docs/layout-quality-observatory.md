@@ -22,11 +22,11 @@ and task reuse; changing the effective config invalidates stale results.
 
 Execution isolation:
 
-- `--task-timeout`: semantic or topology task budget in seconds
+- `--task-timeout`: channels or topology task budget in seconds
 - `--case-timeout`: total budget for one circuit
 - `--benchmark-timeout`: total process budget
 
-Each semantic and topology request runs in its own child process. The observer
+Each channels and topology request runs in its own child process. The observer
 does not change production search budgets. Timeout kills the child and records
 `failure_stage=timeout`; the next task continues if its budget remains.
 
@@ -43,7 +43,7 @@ Open:
 - `out/layout-quality/<run>/<case>/index.html`: one case
 - `report.json`: machine-readable results
 
-Each case records semantic, topology, topology + local geometry, and topology +
+Each case records channels, topology, topology + local geometry, and topology +
 2D compaction. Local and 2D variants share one topology board snapshot.
 
 ## Metric Definitions
@@ -83,7 +83,7 @@ Examples:
 
 - Topology placement with channel routing is a local routing fallback, not a
   whole-circuit fallback.
-- Topology selecting semantic or constructive is a whole-circuit fallback.
+- Topology selecting channels or PCL is a whole-circuit fallback.
 - Independent post-processing is not run on a whole-circuit fallback.
 
 ## Skeleton Retention

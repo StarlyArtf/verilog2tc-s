@@ -89,16 +89,16 @@ def search_plan(graph, recognition, config, mode, fallback):
             ("channels",), 1, "native SRAM stack and aligned port rails", features,
         )
     if any(n["kind"] == DECODER_PIN for n in graph.nodes):
-        if mode not in {"auto", "constructive"} and fallback != "adaptive":
-            raise ValueError("Native multi-output pins require constructive placement")
+        if mode not in {"auto", "channels"} and fallback != "adaptive":
+            raise ValueError("Native multi-output pins require channel placement")
         return SearchPlan(
-            ("constructive",), 1, "native multi-output pin ownership", features,
+            ("channels",), 1, "native multi-output pin ownership", features,
         )
 
     if mode != "auto":
         engines = [mode]
         if fallback == "adaptive":
-            engines.extend(("semantic", "channels") if small else ("channels", "semantic"))
+            engines.extend(("channels", "pcl"))
             if small:
                 engines.append("maze")
         return SearchPlan(
@@ -108,13 +108,13 @@ def search_plan(graph, recognition, config, mode, fallback):
     regions = list(selected_regions(recognition.root))
     mixed = any(s.kind in RIGID for s in regions) and any(s.kind not in RIGID for s in regions)
     if config.effort == "fast":
-        engines = ("channels", "semantic") if not small or rigid else ("maze", "channels")
+        engines = ("channels", "pcl") if not small or rigid else ("maze", "channels")
         reason = "single low-cost solution"
     elif mixed:
-        engines = ("channels", "topology", "semantic")
+        engines = ("channels", "topology", "pcl")
         reason = "shared grid for rigid and flexible regions"
     elif small:
-        engines = ("topology", "semantic", "constructive", "channels", "maze")
+        engines = ("topology", "channels", "pcl", "maze")
         reason = "local patterns and pin growth"
     elif ((features["high_fanout_nets"] >= 2 or features["max_fanout"] >= 12)
           and features["fanout_pressure"] >= .08
@@ -123,18 +123,18 @@ def search_plan(graph, recognition, config, mode, fallback):
           and features["routing_search_budget"] >= features["minimum_maze_budget"]):
         # Detailed search is worthwhile when a large flat design concentrates
         # connectivity in a few shared networks and enough budget is available.
-        engines = ("maze", "channels", "topology", "semantic")
+        engines = ("maze", "channels", "topology", "pcl")
         reason = "large combinational shared-fanout pressure"
     elif features["rigid_component_fraction"] >= .25:
-        engines = ("topology", "channels", "semantic")
+        engines = ("topology", "channels", "pcl")
         reason = "rigid repeated structure dominates placement"
     else:
-        # A large flat design should not pay for a whole-board beam or maze.
-        engines = ("channels", "semantic", "topology")
+        # A large flat design should not pay for a whole-board maze.
+        engines = ("channels", "pcl", "topology")
         reason = "bounded column folding for large designs"
     if config.effort == "thorough" and rigid and not mixed:
-        engines = ("topology", "semantic", "channels", "constructive") if small else (
-            "channels", "topology", "semantic")
+        engines = ("topology", "channels", "pcl") if small else (
+            "channels", "topology", "pcl")
     if fallback != "adaptive":
         engines = engines[:1]
     compare = {"fast": 1, "normal": 1, "thorough": 3 if small else 2}[config.effort]

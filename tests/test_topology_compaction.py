@@ -15,7 +15,7 @@ class TopologyCompactionTests(unittest.TestCase):
         graph, _ = map_yosys_to_tc(design, top)
         config = LayoutConfig()
         debug = {}
-        blob, _ = route_and_emit(graph, layout="constructive", config=config, debug=debug, verbose=False)
+        blob, _ = route_and_emit(graph, layout="channels", reserve_tracks=True, config=config, debug=debug, verbose=False)
         stages, trace = compact_topology(graph, parse_circuit_bytes(blob), debug, config)
         self.assertEqual(list(stages), [
             "baseline", "auxiliary_attachment", "channel_compaction", "constraint_compaction", "final",

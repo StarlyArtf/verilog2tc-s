@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import patch
+from verilog2tc.tc_config_resolver import ConfigResolver
 from verilog2tc.tc_ir import TCNetlist
-from verilog2tc.tc_pin_map import check_pin_access, pin_map, validate_pins
+from verilog2tc.tc_pin_map import check_pin_access, pin_map, pin_plan, validate_pins
 from verilog2tc.tc_route import route_and_emit
 
 
@@ -106,6 +108,52 @@ class PinMapTests(unittest.TestCase):
         blob, stats = route_and_emit(g, layout="pcl", locked_pins=pins, verbose=False)
         self.assertEqual(pin_map(blob)["y"]["slot"], [2, 0])
         self.assertEqual(stats["canvas"]["pin_expansion"], {"left": 0, "right": 2})
+
+    def test_preplanned_rows_all_backends(self):
+        pins = {name: dict(direction="input" if name != "y" else "output", bits=1, slot=slot)
+                for name, slot in zip("aby", [[-1, 2], [-1, -1], [1, 1]])}
+        for mode in ("auto", "pcl", "maze", "channels", "topology",
+                     "blackbox", "blackbox-extreme"):
+            with self.subTest(mode=mode):
+                config = ConfigResolver.resolve(mode=mode, cli_overrides={"effort": "fast"}).config
+                debug = {}
+                blob, stats = route_and_emit(self.graph(), layout=mode, locked_pins=pins,
+                                             config=config, fallback="strict", verbose=False, debug=debug)
+                self.assertEqual(stats["canvas"]["pin_planning"], "before_routing")
+                self.assertIsNone(pin_plan())
+                actual = pin_map(blob)
+                for name, spec in actual.items():
+                    x, y = spec["slot"]
+                    self.assertEqual(y, pins[name]["slot"][1])
+                    self.assertTrue(x >= 1 if name == "y" else x <= -1)
+                self.assertEqual(actual["a"]["slot"][0], actual["b"]["slot"][0])
+                self.assertIn("pin_frame", debug["trace"])
+
+    def test_rows_reach_v0_and_no_post_export_routing(self):
+        from verilog2tc import tc_pcl, tc_route
+        g = self.graph()
+        pins = {n: dict(direction="output" if n == "y" else "input", bits=1, slot=slot,
+                        mode="fixed") for n, slot in zip("aby", [[-6, 3], [-6, -2], [7, 1]])}
+        original = tc_pcl._select_transports
+        original_route = tc_route.MazeRouter.route_all
+        calls = []
+
+        def v0(plan, y, *args, **kwargs):
+            self.assertEqual((y[0], y[1], y[3]), (24, -16, 8))
+            calls.append("V0")
+            return original(plan, y, *args, **kwargs)
+
+        def route(router, *args, **kwargs):
+            pin_plan(g).frame(router.positions)
+            calls.append("route")
+            return original_route(router, *args, **kwargs)
+
+        config = ConfigResolver.resolve(mode="pcl", cli_overrides={"effort": "fast"}).config
+        with patch.object(tc_pcl, "_select_transports", v0), patch.object(tc_route.MazeRouter, "route_all", route):
+            blob, _ = route_and_emit(g, layout="pcl", config=config, locked_pins=pins, verbose=False)
+        self.assertEqual(calls, ["V0", "route"])
+        for name, spec in pin_map(blob).items():
+            self.assertEqual(spec["slot"], pins[name]["slot"])
 
     def test_invalid_interface(self):
         g = self.graph()

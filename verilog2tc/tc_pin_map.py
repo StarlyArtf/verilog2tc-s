@@ -1,13 +1,13 @@
 """Row-stable Foundry pins with optional exact slot locks."""
 import json
-from itertools import chain
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from .tc_binary import parse_circuit_bytes
 from .tc_geometry import footprint, IO_CELL_SIZE
 from .tc_hierarchical_layout import external_offset
-from .tc_validation import layout_components
-from .tc_workshop import LOW, HIGH, check_canvas, dimensions
+from .tc_workshop import LOW, HIGH
 
 DIRECTIONS = {"cc_input": "input", "cc_output": "output"}
 
@@ -116,49 +116,8 @@ def load_pins(path, graph):
     return validate_pins(pins, graph)
 
 
-def _cells(c, pos):
-    shape = footprint(c["kind"], pos, c["rot"])
-    return shape.body | set(shape.inputs) | set(shape.outputs)
-
-
 def _group(spec):
     return "fixed" if spec.get("mode") == "fixed" else spec["direction"]
-
-
-def _extensions(pins, core):
-    """Try the requested columns first, then outward translations by total distance."""
-    yield 0, 0
-    if all(_group(p) == "fixed" for p in pins.values()):
-        return
-    occupied = {external_offset(point) for c in core for point in _cells(c, c["pos"])}
-    fixed = {tuple(p["slot"]): name for name, p in pins.items() if _group(p) == "fixed"}
-
-    def distances(group, sign):
-        moving = {name: p["slot"] for name, p in pins.items() if _group(p) == group}
-        if not moving:
-            return [0]
-        edge = (LOW if sign < 0 else HIGH) // IO_CELL_SIZE
-        limit = min(sign * (edge - x) for x, y in moving.values())
-        # Scan from the requested column through the outer edge, plus a
-        # spare slot for wire escape. Eliminate impossible sides independently.
-        outer = max((sign * x for x, _ in occupied | fixed.keys()), default=0)
-        clearance = max(0, outer - min(sign * x for x, _ in moving.values()) + 1)
-        result = []
-        for distance in range(min(limit, clearance + 1) + 1):
-            shifted = {(x + sign * distance, y): name for name, (x, y) in moving.items()}
-            if shifted.keys() & fixed.keys():
-                continue
-            try:
-                _open_sides(fixed | shifted, occupied)
-            except ValueError:
-                continue
-            result.append(distance)
-        return result
-
-    inputs = distances("input", -1)
-    outputs = distances("output", 1)
-    attempts = [(left, right) for left in inputs for right in outputs if left or right]
-    yield from sorted(attempts, key=lambda pair: (sum(pair), max(pair), pair))
 
 
 def _shifted(pins, left, right):
@@ -177,101 +136,120 @@ def verify_slots(blob, requested, canvas):
         raise ValueError("Foundry pin map changed on readback")
 
 
-def lock_slots(graph, pins, parts, wires, canvas, config, nets, pcl=None):
-    """Expand elastic columns before resorting to moving the logic as a unit."""
-    from .tc_workshop import bounds
-    if all(list(external_offset(c["pos"])) == pins[c["user_label"]]["slot"]
-           for c in parts if c["kind"] in DIRECTIONS):
+_active = ContextVar("foundry_pin_plan", default=None)
+
+
+@contextmanager
+def pin_planning(graph, pins):
+    """One immutable interface per search, with independent frames per candidate."""
+    token = _active.set(PinPlan(graph, pins) if pins else None)
+    try:
+        yield _active.get()
+    finally:
+        _active.reset(token)
+
+
+def pin_plan(graph=None):
+    plan = _active.get()
+    return plan if graph is None or (plan and plan.graph is graph) else None
+
+
+class PinPlan:
+    """Materialize rows and outward column translations before routing.
+
+    Backends use local coordinates. A frame records the rigid translation
+    into the Foundry canvas. Export may translate the whole board only.
+    """
+    def __init__(self, graph, pins):
+        self.graph = graph
+        self.specs = {n["id"]: pins[n["label"]] for n in graph.nodes if n["kind"] in DIRECTIONS}
+        self.rows = {i: spec["slot"][1]*IO_CELL_SIZE for i, spec in self.specs.items()}
+        self.frames = {}
+
+    def _key(self, positions):
+        return tuple(positions[i] for i in self.specs)
+
+    def frame(self, positions):
         try:
-            check_pin_access(parts)
-        except ValueError:
-            pass  # Slots match but their access rays need a different core position.
+            return self.frames[self._key(positions)]
+        except KeyError:
+            raise AssertionError("Candidate moved a preplanned port") from None
+
+    def place(self, positions, *, limits=None, y_origin=None, margin=7, rotations=None,
+              row_adjust=None):
+        """Use the core envelope or a backend's reserved channel edges."""
+        points = []
+        for i, pos in positions.items():
+            if i not in self.specs:
+                shape = footprint(self.graph.nodes[i]["kind"], pos, (rotations or {}).get(i, 0))
+                points.extend((*shape.body, *shape.inputs, *shape.outputs))
+        if points:
+            xs, ys = zip(*points)
+            left, right = min(xs)-margin, max(xs)+margin
+            cy = (min(ys)+max(ys))//2
         else:
-            return parts, wires, canvas
-    core = [c for c in parts if c["kind"] not in DIRECTIONS]
-    shifts = [(0, 0)]
-    if core and pins:
-        box = bounds(core, [])
-        rows = [spec["slot"][1]*IO_CELL_SIZE for spec in pins.values()]
-        # If a larger implementation fills the fixed outline, move its logic
-        # clear of the ports as a group, preserving RAM and register geometry.
-        cols = [spec["slot"][0]*IO_CELL_SIZE for spec in pins.values()]
-        xs = (max(cols)+10-box[0], min(cols)-10-box[2])
-        ys = (max(rows)+10-box[1], min(rows)-10-box[3])
-        # A diagonal shift clears every port row and column simultaneously.
-        shifts.extend((0, dy) for dy in ys)
-        shifts.extend((dx, 0) for dx in xs)
-        shifts.extend((dx, dy) for dx in xs for dy in ys)
-    errors = []
-    trials = chain(
-        ((0, 0, left, right) for left, right in _extensions(pins, core)),
-        ((dx, dy, 0, 0) for dx, dy in dict.fromkeys(shifts) if dx or dy),
-    )
-    for dx, dy, left, right in trials:
-        proposed = _shifted(pins, left, right)
-        trial = [dict(c, pos=(c["pos"][0]+dx, c["pos"][1]+dy))
-                 if c["kind"] not in DIRECTIONS else dict(c) for c in parts]
-        try:
-            offset = canvas["offset"][0]+dx, canvas["offset"][1]+dy
-            slots = {tuple(spec["slot"]): name for name, spec in proposed.items()}
-            if len(slots) != len(pins):
+            left = right = cy = 0
+        if limits is not None:
+            left, right = limits
+        if y_origin is not None:
+            cy = y_origin
+        cx = (left+right)//2
+        # A fixed edge constrains the origin instead of moving with the core.
+        low, high = -10**6, 10**6
+        for spec in self.specs.values():
+            if _group(spec) != "fixed":
                 continue
-            _open_sides(slots)
-            result = _place(graph, proposed, trial, canvas, config, nets, pcl, offset)
-        except (AssertionError, ValueError, RuntimeError) as error:
-            errors.append(str(error))
-            continue
-        placed, routes, report = result
-        if left or right:
-            report["pin_expansion"] = {"left": left, "right": right}
-        report["offset"] = offset
-        return placed, routes, report
-    raise ValueError("Pin placement failed: " + " / ".join(dict.fromkeys(errors)))
-
-
-def _place(graph, pins, parts, canvas, config, nets, pcl, offset):
-    from .tc_route import MazeRouter
-
-    ports = [c for c in parts if c["kind"] in DIRECTIONS]
-    used = set()
-    for c in parts:
-        if c["kind"] not in DIRECTIONS:
-            used.update(_cells(c, c["pos"]))
-    occupied = set()
-    step = IO_CELL_SIZE
-    half = step // 2
-    offsets = sorted(((i, j) for i in range(-half, half) for j in range(-half, half)),
-                     key=lambda p: (min(p) < 0, abs(p[0])+abs(p[1]), p))
-    for c in ports:
-        name = c["user_label"]
-        x, y = pins[name]["slot"]
-        for dx, dy in offsets:
-            pos = x*step+dx, y*step+dy
-            cell = pos[0]//step, pos[1]//step
-            cells = _cells(c, pos)
-            if (cell in occupied or cells & used or
-                    any(not LOW <= v <= HIGH for point in cells for v in point)):
+            x = spec["slot"][0]*IO_CELL_SIZE
+            if spec["direction"] == "input":
+                high = min(high, left-x)
+            else:
+                low = max(low, right-x)
+        if low <= high:
+            cx = min(high, max(low, cx))
+        moves = {"input": 0, "output": 0, "fixed": 0}
+        for kind, sign, boundary in (("input", -1, left), ("output", 1, right)):
+            required = max((sign*(boundary-cx)-sign*s["slot"][0]*IO_CELL_SIZE
+                            for s in self.specs.values() if _group(s) == kind), default=0)
+            if points:
+                # Up to three cells outward are still inside the same exterior
+                # slot. Use them before moving an entire public column.
+                moves[kind] = max(0, (required-3+IO_CELL_SIZE-1)//IO_CELL_SIZE)
+        # Mixed fixed and elastic columns may initially enclose one another.
+        # Search slot translations only. No wires exist at this stage.
+        from heapq import heappop, heappush
+        queue = [(0, moves["input"], moves["output"])]
+        seen = set()
+        mobile = {_group(s) for s in self.specs.values()}
+        occupied = {external_offset((x-cx, y-cy)) for x, y in points}
+        while queue:
+            cost, dl, dr = heappop(queue)
+            if (dl, dr) in seen:
                 continue
-            c["pos"] = pos
-            occupied.add(cell)
-            used.update(cells)
-            break
+            seen.add((dl, dr))
+            proposed = _shifted(self.specs, dl, dr)
+            slots = {tuple(s["slot"]): i for i, s in proposed.items()}
+            if any(not LOW <= x*IO_CELL_SIZE <= HIGH for x, _ in slots):
+                continue
+            if len(slots) == len(self.specs):
+                try:
+                    _open_sides(slots, occupied)
+                except ValueError:
+                    pass
+                else:
+                    break
+            if "input" in mobile:
+                heappush(queue, (cost+1, dl+1, dr))
+            if "output" in mobile:
+                heappush(queue, (cost+1, dl, dr+1))
         else:
-            raise ValueError(f"No free anchor for {name} at locked slot {(x,y)}")
-    check_pin_access(parts)
-    check_canvas(parts, [])
-    logical = layout_components(graph, parts)
-    router = MazeRouter(graph, {i: c["pos"] for i, c in enumerate(logical)},
-                        rotations={i: c["rot"] for i, c in enumerate(logical)},
-                        config=config, nets=nets)
-    if pcl is not None:
-        from .tc_pcl import route_locked
-        ok = route_locked(router, pcl, offset)
-    else:
-        ok = router.route_all(min(3, config.routing.ripup_iterations), fanout_first=True)[0]
-    if not ok:
-        raise ValueError(f"Cannot route locked pins, failed nets {router.failed_nets}")
-    wires = router.export_wires()
-    box = check_canvas(parts, wires)
-    width, height = dimensions(box)
-    return parts, wires, dict(canvas, bounds=box, width=width, height=height, area=width*height)
+            raise AssertionError("No unobstructed horizontal pin placement within Foundry bounds")
+        for (x, y), i in slots.items():
+            px = cx+x*IO_CELL_SIZE
+            if points:
+                if self.specs[i]["direction"] == "input":
+                    px = max(px-3, min(left, px))
+                else:
+                    px = min(px+3, max(right, px))
+            positions[i] = (px, cy+y*IO_CELL_SIZE+(row_adjust or {}).get(i, 0))
+        self.frames[self._key(positions)] = ((-cx, -cy), dl, dr)
+        return positions

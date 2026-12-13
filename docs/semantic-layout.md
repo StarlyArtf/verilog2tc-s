@@ -1,6 +1,6 @@
 # Architecture-aware Schematic Layout
 
-`semantic` is the default layout mode. It preserves the existing TC mapper, channel router, maze router, v16 serializer, DRC, round-trip LVS, and hierarchical export.
+> Historical design notes. The standalone `semantic` and `constructive` modes have been removed. Current exports default to `auto`. Shared structure detection and floorplanning remain available internally. See the [current CLI](../README.md) for usage.
 
 ## Pipeline
 

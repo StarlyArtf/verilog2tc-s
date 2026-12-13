@@ -48,7 +48,7 @@ class SemanticLayoutTests(unittest.TestCase):
             side_effect=AssertionError("optional refinement failed"),
         ):
             blob, stats = route_and_emit(
-                g, layout="semantic", verbose=False, debug=debug,
+                g, layout="channels", verbose=False, debug=debug,
             )
         self.assertTrue(blob)
         self.assertFalse(any("+refine" in item["name"] for item in debug["candidates"]))
@@ -66,18 +66,6 @@ class SemanticLayoutTests(unittest.TestCase):
             for item in debug["search"]["rejections"]
         ))
 
-    def test_semantic_selection_guards_against_area_blow_up(self):
-        def candidate(name, score, width, height):
-            return Candidate(name, {}, {}, {
-                "width": width, "height": height, "wire_crossings": 0,
-            }, {}, score)
-
-        ordered = _select_candidates([
-            candidate("semantic-wide", 0.50, 3400, 1400),
-            candidate("semantic-wide+packed", 0.55, 1500, 650),
-        ], "semantic")
-        self.assertEqual(ordered[0].name, "semantic-wide+packed")
-
     def test_semantic_selection_rejects_mandatory_invariant_failure(self):
         def candidate(name, score, failures):
             return Candidate(name, {}, {}, {
@@ -88,7 +76,7 @@ class SemanticLayoutTests(unittest.TestCase):
         ordered = _select_candidates([
             candidate("semantic-wide", 0.10, 1),
             candidate("semantic-wide+packed", 0.50, 0),
-        ], "semantic")
+        ], "channels")
         self.assertEqual(ordered[0].name, "semantic-wide+packed")
 
     def test_chain_uses_direct_horizontal_connections(self):
@@ -99,7 +87,7 @@ class SemanticLayoutTests(unittest.TestCase):
         g.cc_output(i, 1, "y")
         recognized = recognize(g)
         self.assertTrue(any(s.kind == "chain" and len(s.nodes) == 5 for s in recognized.structures))
-        raw, _ = route_and_emit(g, layout="semantic", verbose=False)
+        raw, _ = route_and_emit(g, layout="channels", verbose=False)
         board = parse_circuit_bytes(raw)
         gates = [c["pos"] for c in board["components"] if c["kind"] == "not_bit"]
         self.assertEqual(len({y for _, y in gates}), 1)
@@ -302,7 +290,7 @@ class SemanticLayoutTests(unittest.TestCase):
     def test_semantic_debug_writes_architecture_and_legacy_previews(self):
         g = ripple(4)
         debug = {}
-        route_and_emit(g, layout="semantic", verbose=False, debug=debug)
+        route_and_emit(g, layout="channels", verbose=False, debug=debug)
         with TemporaryDirectory() as scratch:
             directory = Path(scratch)
             write_debug(directory, debug, g, layout=True, routing=True, svg=True)
@@ -320,46 +308,3 @@ class SemanticLayoutTests(unittest.TestCase):
                 "preview.svg",
             }
             self.assertTrue(expected <= {path.name for path in directory.iterdir()})
-
-    def test_small_semantic_layout_tries_detailed_maze_after_structure(self):
-        g = TCNetlist("small_semantic")
-        data = g.cc_input(8, "data")
-        enable = g.cc_input(1, "enable")
-        for index in range(5):
-            bit = g.slice(data, index, 1)
-            value = g.register(1, enable, bit)
-            value = g.xor1(value, bit)
-            g.cc_output(value, 1, f"out{index}")
-        debug = {}
-        route_and_emit(g, layout="semantic", verbose=False, debug=debug)
-        self.assertTrue(any("+maze" in candidate["name"] for candidate in debug["candidates"]))
-
-    def test_large_compact_semantic_packs_its_regions_before_detailed_routing(self):
-        g = TCNetlist("large_semantic_compaction")
-        data = g.cc_input(24, "data")
-        for index in range(24):
-            bit = g.slice(data, index, 1)
-            value = g.xor1(g.or1(g.and1(bit, g.not1(bit)), g.not1(bit)), bit)
-            g.cc_output(value, 1, f"out{index}")
-        self.assertGreater(len(g.nodes), 64)
-        debug = {}
-        route_and_emit(g, layout="semantic", verbose=False, debug=debug)
-        maze = [
-            candidate for candidate in debug["candidates"]
-            if "+packed+maze" in candidate["name"]
-        ]
-        self.assertTrue(maze)
-        packed_channel = [
-            candidate for candidate in debug["candidates"]
-            if "+packed" in candidate["name"] and "+maze" not in candidate["name"]
-        ]
-        self.assertTrue(packed_channel)
-        best_maze = min(
-            candidate["bounds"][0] * candidate["bounds"][1]
-            for candidate in maze
-        )
-        best_channel = min(
-            candidate["bounds"][0] * candidate["bounds"][1]
-            for candidate in packed_channel
-        )
-        self.assertLess(best_maze, best_channel)

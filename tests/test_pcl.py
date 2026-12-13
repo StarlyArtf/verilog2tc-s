@@ -160,8 +160,8 @@ class PclTests(unittest.TestCase):
             validate_layout(graph, {"components": build_tc_comps(graph, positions),
                                     "wires": router.export_wires()})
 
-    def test_rotated_pin_lock_keeps_physical_clusters(self):
-        from verilog2tc.tc_pcl import route_locked
+    def test_rotated_physical_clusters(self):
+        from verilog2tc.tc_pcl import record_routes
         from verilog2tc.tc_route import MazeRouter, build_tc_comps
         graph = TCNetlist("rotated_tree")
         src = graph.cc_input(1, "src")
@@ -174,7 +174,9 @@ class PclTests(unittest.TestCase):
         trace = {"direction": "down", "spacing": {"component_gap": 4},
                  "trunk_guides": {}, "transport_prediction": {},
                  "products": [{"source": src, "planned_transport": "hierarchical_tree"}]}
-        self.assertTrue(route_locked(router, trace, (0, 0)))
+        configure_trees(router, [src], 4, horizontal=True)
+        self.assertTrue(router.route_all(fanout_first=True)[0])
+        record_routes(trace, router)
         self.assertEqual(trace["routed_clusters"], {src: 2})
         self.assertEqual(trace["transport_prediction"]["tree_applied"], 1)
         validate_layout(graph, {"components": build_tc_comps(graph, positions, rotations=rotations),

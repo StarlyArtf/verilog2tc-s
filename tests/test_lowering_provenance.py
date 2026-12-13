@@ -61,10 +61,10 @@ class LoweringProvenanceTests(unittest.TestCase):
     def test_alu_selector_bus_survives_refinement_inside_board_height(self):
         graph, _ = map_yosys_to_tc(self.design, self.top)
         plain, ordered = {}, {}
-        _, baseline = route_and_emit(graph, layout="constructive", debug=plain,
+        _, baseline = route_and_emit(graph, layout="channels", reserve_tracks=True, debug=plain,
                                      use_logical_buses=False, verbose=False)
-        _, result = route_and_emit(graph, layout="constructive", debug=ordered, verbose=False)
-        tracks = [track for track in ordered["trace"]["constructive"]["tracks"]
+        _, result = route_and_emit(graph, layout="channels", reserve_tracks=True, debug=ordered, verbose=False)
+        tracks = [track for track in ordered["trace"]["schematic"]["tracks"]
                   if track["kind"] == "Logical Bus"]
         self.assertEqual(len(tracks), 4)
         self.assertTrue(all(track["actual"] for track in tracks))

@@ -68,7 +68,7 @@ V1 逐对统计所有不同交点，同一坐标出现多次只计一次。每�
 
 - Direct 和 Hierarchical Tree 不预留单条全局主干。
 - 分层树按最终引脚位置重新分簇，旋转布局先还原坐标轴。每簇先接最靠近中位点的引脚，再从该簇的接入线附近和已完成的局部分支接出其余引脚。物理分簇不足两簇或布线失败时使用普通分支树。失败时先撤回该网络上已试接的线段。
-- 工坊使用 `--pins` 移动端口时，主干预留轨道随内部逻辑平移。遇到元件或引脚占用时取消对应预留，重新计算分簇，并按最终布线更新统计。
+- 工坊使用 `--pins` 时，V0 排序直接读取端口指定行，V1 不交换端口。布局器保持从左向右的数据流，按主干通道和内部元件的实际边界确定端口列，再进行详细布线。
 - Local Trunk、Global Trunk 和 Feedback Loop 可以预留一条主干轨道。
 - Local Trunk 可在生产者阶段和最早上需要消费者之间选择主干阶段。
 - Global Trunk 在可行消费阶段中选择预计成本最低者。
@@ -96,7 +96,7 @@ V1 逐对统计所有不同交点，同一坐标出现多次只计一次。每�
 - `products[*].planned_transport` 为候选提交给详细布线器的计划。
 - `products[*].transport_applied` 为实际采用的结构。预留主干或分层树未能采用时标记为 `branch_fallback`。
 - `routed_clusters` 记录实际按分层树布通的网络及各自的簇数。`routed_trunks` 记录实际布通的主干。
-- `trunk_guides` 按网络记录预留类型、是否纵向、固定坐标、起点和终点，使用导出电路坐标。因引脚锁定触发重布线时，`pin_lock.reserved` 和 `pin_lock.blocked` 分别记录保留和被遮挡的预留轨道。
+- `trunk_guides` 按网络记录预留类型、是否纵向、固定坐标、起点和终点，使用导出电路坐标。使用引脚定义时，`pin_lock.phase` 为 `before_routing`，`pin_lock.reserved` 记录规划的轨道，实际采用的主干见 `routed_trunks`。
 - `products[*].transport_cost`：估计成本。
 - `products[*].transport_crossings`：增量选择时与已选产物虚拟线段的预测交叉数。
 - `products[*].transport_clusters`：消费簇数量。

@@ -21,7 +21,7 @@ def main():
     parser.add_argument("rtl", nargs="+")
     parser.add_argument("-t", "--top", required=True)
     parser.add_argument("-o", "--output", required=True, type=Path)
-    parser.add_argument("--layout", choices=("semantic", "constructive"), default="constructive")
+    parser.add_argument("--layout", choices=("channels", "topology"), default="channels")
     parser.add_argument("--cycles", type=int, default=200)
     options = parser.parse_args()
     design, top = run_yosys_to_json(options.rtl, options.top)
@@ -39,7 +39,7 @@ def main():
         started = perf_counter()
         debug = {"wide_report": graph.wide_report}
         blob, stats = route_and_emit(
-            graph, config=config, layout=options.layout, debug=debug,
+            graph, config=config, layout=options.layout, debug=debug, reserve_tracks=options.layout == "channels",
             use_provenance=provenance, use_logical_buses=bus,
         )
         elapsed = perf_counter() - started
@@ -52,15 +52,10 @@ def main():
         if baseline is None:
             baseline = debug["board"]
         metrics = json.loads((parent / "layout_debug" / "layout_metrics.json").read_text())
-        construct = debug.get("constructive", {})
         summary[label] = {
             "compiler_provenance": provenance, "logical_buses": bus,
             "physical_netlist_sha256": physical_netlist_hash,
             "search_limits": {
-                "beam_width": construct.get("beam_width"),
-                "beam_expansions": construct.get("expansion_limit"),
-                "frontier_choices": construct.get("frontier_choice_limit"),
-                "placement_candidates": construct.get("candidate_limit"),
                 "route_pair_expansions": config.routing.search_budget,
                 "ripup_rounds": config.routing.ripup_iterations,
             },
@@ -70,8 +65,6 @@ def main():
             "compiler_structure_count": metrics["compiler_structure_count"],
             "logical_bus_group_count": metrics["logical_bus_group_count"],
             "fallback_components": sum(len(region["nodes"]) for region in debug["recognition"].fallback),
-            "search_objects": construct.get("search_objects"),
-            "beam_expansions": construct.get("expansions"),
             "positions_changed_from_A": debug["board"]["components"] != baseline["components"],
             "wires_changed_from_A": debug["board"]["wires"] != baseline["wires"],
             "validation": "DRC and read-back LVS passed",

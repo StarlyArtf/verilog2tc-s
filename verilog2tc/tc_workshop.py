@@ -86,11 +86,12 @@ def center_offset(components, box, *, preserve_phase=False, target="foundry"):
     raise WorkshopError(f"{label} {side}x{side}: no legal I/O grid offset for bounds {box}")
 
 
-def center(components, wires, *, shapes=None, preserve_phase=False, target="foundry"):
+def center(components, wires, *, shapes=None, preserve_phase=False, target="foundry", offset=None):
     box = bounds(components, wires, shapes=shapes)
     _, side = CANVASES[target]
     low, high = -side//2, side//2-1
-    dx, dy = center_offset(components, box, preserve_phase=preserve_phase, target=target)
+    dx, dy = offset if offset is not None else center_offset(
+        components, box, preserve_phase=preserve_phase, target=target)
 
     def move(point):
         return point[0]+dx, point[1]+dy
@@ -122,7 +123,7 @@ def translate_guides(trace, offset):
             t.net: (t.kind, t.vertical, t.coordinate, t.start, t.end)
             for t in shifted_guides(pcl, offset)
         }
-    if schematic := trace.get("constructive"):
+    if schematic := trace.get("schematic"):
         schematic["regions"] = {name: box(b) for name, b in schematic["regions"].items()}
         schematic["internal_bounds"] = box(schematic["internal_bounds"])
         for track in schematic["tracks"]:

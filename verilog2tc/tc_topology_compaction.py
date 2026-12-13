@@ -1,4 +1,4 @@
-"""Compact a constructive board by moving attachments and closing legal seams."""
+"""Compact a schematic board by moving attachments and closing legal seams."""
 
 import argparse
 import hashlib
@@ -86,9 +86,9 @@ def _checked(graph, recognition, board, context, tracks, required):
     return Stage(board, context, tracks, read, metrics, empty, channels, lengths)
 
 
-def _tracks(constructive):
+def _tracks(schematic):
     result = []
-    for track in constructive["tracks"]:
+    for track in schematic["tracks"]:
         axis = int(track["direction"] == "vertical")
         result.append({
             **track, "preferred_direction": track["direction"], "channel": track["kind"],
@@ -319,7 +319,7 @@ def compact_topology(graph, board, debug, config):
     """Return the five ablation stages from one routed physical netlist."""
     graph.validate_physical_widths()
     recognition = debug["recognition"]
-    trace = debug["trace"]["constructive"]
+    trace = debug["trace"]["schematic"]
     context = {**trace, "datapath": recognition.datapath, "region_of": dict(trace["region_of"])}
     tracks = _tracks(trace)
     required = {t["net"] for t in tracks if t["kind"]=="Logical Bus" and t["actual"]}
@@ -501,7 +501,7 @@ def _placement_trace(graph, recognition, config, final_positions):
         "seed_pitch": plan.pitch, "area": area, "bounds": bounds,
         "component_footprint_area": len(cells), "component_occupancy_ratio": len(cells)/area,
         "pin_bbox_wire_lower_bound": hpwl, "routed_wire_length": None,
-        "moved_during_constructive_placement": {
+        "moved_during_schematic_placement": {
             i: {"seed": point, "routed": final_positions[i]} for i, point in seeds.items()
             if point != final_positions[i]
         },
@@ -534,7 +534,7 @@ def main(argv=None):
     if opts.output.exists():
         parser.error(f"Choose a new output directory: {opts.output}")
     resolved = ConfigResolver.resolve(
-        mode="constructive",
+        mode="channels",
         json_path=opts.layout_config,
         cli_overrides={
             "objective": opts.objective,
@@ -545,12 +545,12 @@ def main(argv=None):
             "layout_style": opts.layout_style,
         },
     )
-    ConfigResolver.record_mode_usage(resolved, "constructive")
+    ConfigResolver.record_mode_usage(resolved, "channels")
     config = resolved.config
     design, top = run_yosys_to_json(opts.rtl, opts.top)
     graph, clocks = map_yosys_to_tc(design, top)
     debug = {}
-    blob, _ = route_and_emit(graph, layout="constructive", config=config, debug=debug, verbose=False)
+    blob, _ = route_and_emit(graph, layout="channels", reserve_tracks=True, config=config, debug=debug, verbose=False)
     stages, trace = compact_topology(graph, parse_circuit_bytes(blob), debug, config)
     baseline = stages["baseline"]
     recognition = debug["recognition"]
@@ -559,10 +559,8 @@ def main(argv=None):
     trace["physical_netlist_sha256"] = hashlib.sha256(
         json.dumps(graph.nodes, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    construct = debug["trace"]["constructive"]
+    construct = debug["trace"]["schematic"]
     trace["routing_budget"] = {
-        "beam_width": construct["beam_width"], "beam_expansions": construct["expansion_limit"],
-        "frontier_choices": construct["frontier_choice_limit"], "placement_candidates": construct["candidate_limit"],
         "route_pair_expansions": config.routing.search_budget, "ripup_rounds": config.routing.ripup_iterations,
     }
     if opts.residual or opts.local_geometry:
@@ -580,7 +578,7 @@ def main(argv=None):
     }
     opts.output.mkdir(parents=True)
     (opts.output/"effective_config.json").write_text(
-        json.dumps(resolved.debug_dict(layout_mode="constructive"), indent=2)+"\n",
+        json.dumps(resolved.debug_dict(layout_mode="channels"), indent=2)+"\n",
         encoding="utf-8",
     )
     reports = {}

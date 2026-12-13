@@ -13,7 +13,7 @@ import tempfile
 
 # Built-in Verilog blackbox declarations for optional direct TC primitive instantiation.
 # Users can ALSO write pure standard Verilog — tech_map automatically matches
-# inc, neg, nand, nor, xnor, rol, ror, counter, mux, switch, etc.!
+# inc, neg, nand, nor, xnor, counter, mux, switch, etc.!
 TC_PRIMITIVE_LIB_V = r"""
 (* blackbox *)
 module tc_clz #(parameter W = 32) (

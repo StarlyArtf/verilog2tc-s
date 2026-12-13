@@ -4,7 +4,7 @@ Middle-end Legalizer & Tech-Mapper: Yosys Word-Level JSON -> TC-IR (TCNetlist).
 Maps Verilog constructs onto ALL native Turing Complete primitives:
   - Storage/Control: register_word, register_bit, counter, constant, mux_word, switch_word, switch_bit
   - Arithmetic/Compare: add, mul, div, mod, less_s, less_u, equal, inc, neg
-  - Bitcount/Shift/Rotate: clz, ctz, ror, asr, lsr, rol, lsl
+  - Bitcount/Shift: clz, ctz, asr, lsr, lsl (rotates use shifts and OR)
   - Bitwise (Word & Bit): and, or, not, nand, nor, xnor, xor
   - Peephole Fusions:
       * $add(x, 1) / $add(1, x)            -> inc
@@ -12,8 +12,6 @@ Maps Verilog constructs onto ALL native Turing Complete primitives:
       * $not($and(a, b))                   -> nand_word / nand_bit
       * $not($or(a, b))                    -> nor_word / nor_bit
       * $not($xor(a, b))                   -> xnor_word / xnor_bit
-      * $or($shl(x, s), $shr(x, W - s))    -> rol
-      * $or($shr(x, s), $shl(x, W - s))    -> ror
       * $dff/$sdff with D = q + 1          -> counter
 """
 from collections import defaultdict
@@ -21,6 +19,7 @@ from contextlib import contextmanager
 import math
 from .tc_provenance import ChunkLowering, ChunkStep, MuxLowering, MuxStep, OperationLowering
 from .tc_ir import TCNetlist
+from .tc_optimizer import TCOptimizer
 from .tc_primitives import TARGET
 from .tc_wide import (
     PhysicalBundle, PhysicalChunk, PortBundle,
@@ -57,7 +56,8 @@ def _is_const_bits(bits: list) -> tuple[bool, int]:
 
 
 class YosysToTCMapper:
-    def __init__(self, module_name: str, mod_def: dict):
+    def __init__(self, module_name: str, mod_def: dict, *, opt_level=2):
+        self.optimizer = TCOptimizer(opt_level)
         self.module_name = module_name
         self.mod = mod_def
         self.g = TCNetlist(name=module_name, optimize=True)
@@ -869,67 +869,6 @@ class YosysToTCMapper:
             return cname, cdef
         return None
 
-    def _try_match_rotate(self, a_bits: list, b_bits: list, out_w: int) -> int | None:
-        """
-        Match `(x << s) | (x >> (W - s))` -> native `rol`,
-        and   `(x >> s) | (x << (W - s))` -> native `ror`!
-        Works for both constant shift amounts and variable `s` / `W - s`!
-        """
-        ca = self._match_same_cell(a_bits)
-        cb = self._match_same_cell(b_bits)
-        if not ca or not cb:
-            return None
-        (_, da), (_, db) = ca, cb
-        ta, tb = da["type"], db["type"]
-        if {ta, tb} != {"$shl", "$shr"}:
-            return None
-
-        shl_def = da if ta == "$shl" else db
-        shr_def = db if ta == "$shl" else da
-
-        x_l = shl_def["connections"]["A"]
-        x_r = shr_def["connections"]["A"]
-        if x_l != x_r or len(x_l) != out_w:
-            return None
-
-        sl = shl_def["connections"]["B"]
-        sr = shr_def["connections"]["B"]
-
-        # Case 1: both shift amounts are constants summing to out_w
-        is_cl, vl = _is_const_bits(sl)
-        is_cr, vr = _is_const_bits(sr)
-        if is_cl and is_cr and (vl + vr == out_w) and (0 < vl < out_w):
-            x_node = self.resolve_bits(x_l, out_w)
-            sh_node = self.g.const(vl, max(2, out_w.bit_length()))
-            return self.g.rol(x_node, sh_node, out_w)
-
-        # Case 2: one shift amount is `W - s` and the other is `s`
-        def is_w_minus_s(sub_bits: list, s_bits: list) -> bool:
-            cs = self._match_same_cell(sub_bits)
-            if not cs or cs[1]["type"] != "$sub":
-                return False
-            sub_a = cs[1]["connections"]["A"]
-            sub_b = cs[1]["connections"]["B"]
-            ok_c, vc = _is_const_bits(sub_a)
-            if not ok_c or vc != out_w:
-                return False
-            # sub_b may be zero-extended version of s_bits
-            min_len = min(len(sub_b), len(s_bits))
-            if sub_b[:min_len] != s_bits[:min_len]:
-                return False
-            tail = sub_b[min_len:] + s_bits[min_len:]
-            return all(b == "0" for b in tail)
-
-        if is_w_minus_s(sr, sl):
-            x_node = self.resolve_bits(x_l, out_w)
-            s_node = self.resolve_bits(sl)
-            return self.g.rol(x_node, s_node, out_w)
-        if is_w_minus_s(sl, sr):
-            x_node = self.resolve_bits(x_l, out_w)
-            s_node = self.resolve_bits(sr)
-            return self.g.ror(x_node, s_node, out_w)
-        return None
-
     def _is_q_plus_one(self, bits: list, q_bits: list) -> bool:
         """Check if `bits` is driven by `$add(q, 1)` or `$add(1, q)`."""
         c = self._match_same_cell(bits)
@@ -1098,7 +1037,7 @@ class YosysToTCMapper:
         self._record_layout_metadata()
         self._record_operations()
         # Step 6: Prune dead / fused nodes & verify 0 combinational loops
-        pruned = self.g.prune_unused()
+        pruned = self.optimizer.run(self.g)
         pruned.validate_physical_widths()
         pruned.topo_order()
         return pruned
@@ -1168,7 +1107,9 @@ class YosysToTCMapper:
                 segments = (SignalSegment(node, 0, self.g.out_width(node)),)
             operator = cell["type"]
             strategy = groups.get(name, "native_or_folded")
-            if name in self.g.mux_lowerings:
+            if name in self.optimizer.selects:
+                strategy = self.optimizer.selects[name]
+            elif name in self.g.mux_lowerings:
                 strategy = "mux_tree"
             elif operator in ("$slice", "$concat", "$pos"):
                 strategy = "logical_view"
@@ -1497,11 +1438,7 @@ class YosysToTCMapper:
                 b = self.resolve_bits(conns["B"], y_w, signed=b_signed)
                 out = self.g.andw(a, b, y_w)
         elif ctype == "$or":
-            rot = self._try_match_rotate(conns["A"], conns["B"], y_w) \
-                if y_w <= PHYSICAL_WORD_WIDTH else None
-            if rot is not None:
-                out = rot
-            elif y_w > PHYSICAL_WORD_WIDTH:
+            if y_w > PHYSICAL_WORD_WIDTH:
                 a = self.resolve_value(conns["A"], y_w, signed=a_signed)
                 b = self.resolve_value(conns["B"], y_w, signed=b_signed)
                 out = self._wide_binary_value(
@@ -1580,9 +1517,11 @@ class YosysToTCMapper:
             res = self.g.asr(a, b, op_w) if a_signed else self.g.lsr(a, b, op_w)
             out = self._resize(res, op_w, y_w, signed=a_signed)
         elif ctype in ("$shift", "$shiftx"):
-            lowered = self._try_lower_aligned_word_select(
-                cname, ctype, conns, params, y_w,
-            )
+            lowered = self.optimizer.lower_select(self, cname, ctype, conns, y_w, b_signed)
+            if lowered is None:
+                lowered = self._try_lower_aligned_word_select(
+                    cname, ctype, conns, params, y_w,
+                )
             if lowered is None:
                 lowered = self._try_lower_dynamic_window(
                     cname, ctype, conns, params, y_w,
@@ -1687,9 +1626,10 @@ class YosysToTCMapper:
 def map_yosys_to_tc(
     yosys_json: dict,
     top_module: str,
+    *, opt_level: int = 2,
 ) -> tuple[TCNetlist, set[str]]:
     """Convert Yosys JSON top module into a pruned, loop-free TCNetlist + set of stripped clock ports."""
     mod_def = yosys_json["modules"][top_module]
-    mapper = YosysToTCMapper(top_module, mod_def)
+    mapper = YosysToTCMapper(top_module, mod_def, opt_level=opt_level)
     tc_netlist = mapper.map_module()
     return tc_netlist, mapper.clock_port_names

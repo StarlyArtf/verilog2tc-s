@@ -760,7 +760,7 @@ def _build_bridge_plan(
 @budget_entry
 def render_module(
     graph, instances: list[Instance], custom_id: int, description: str, config: LayoutConfig,
-    *, architecture: bool = False, layout_mode: str = "semantic",
+    *, architecture: bool = False, layout_mode: str = "auto",
 ) -> tuple[bytes, dict]:
     """Lay out gates, then connect their boundary terminals to real chip pins."""
     layout_debug = {}
@@ -781,13 +781,8 @@ def render_module(
         layout_info["local_portfolio"] = layout_stats["local_portfolio"]
     by_label = {n["label"]: n["id"] for n in graph.nodes if n["kind"] in ("cc_input", "cc_output")}
     proxies = {by_label[label] for instance in instances for label in instance.proxies.values()}
-    inputs, outputs = [
-        [n["id"] for n in graph.nodes if n["kind"] == kind and n["id"] not in proxies]
-        for kind in ("cc_input", "cc_output")
-    ]
-    if layout_mode == "constructive":
-        inputs, outputs = ([n for n in port_order(graph.nodes, kind) if n not in proxies]
-                           for kind in ("cc_input", "cc_output"))
+    inputs, outputs = ([n for n in port_order(graph.nodes, kind) if n not in proxies]
+                       for kind in ("cc_input", "cc_output"))
     if not architecture and max(len(inputs), len(outputs)) > 30:
         raise ValueError(f"{graph.name}: at most 30 physical ports per side")
     if not instances:
@@ -898,15 +893,14 @@ def render_module(
     # Foundry pin coordinates determine the public offsets in the parent board.
     left_x = -64
     right_x = max(64, child_x + 48) if architecture else 64
-    if layout_mode == "constructive":
-        native = (_shape(c, {}) for c in original if c["kind"] not in PORT_KINDS)
-        instance_shapes = [_shape(c, chips) for c in components]
-        span = footprint_bounds((*native, *instance_shapes))
-        if span:
-            # Leave enough space for individual external escape rails. Keep ports
-            # on the engine's eight-cell attachment lattice.
-            left_x = min(-64, 8*((span[0]-8-2*len(inputs))//8))
-            right_x = max(64, 8*((span[2]+15+2*len(outputs))//8))
+    native = (_shape(c, {}) for c in original if c["kind"] not in PORT_KINDS)
+    instance_shapes = [_shape(c, chips) for c in components]
+    span = footprint_bounds((*native, *instance_shapes))
+    if span:
+        # Leave enough space for individual external escape rails. Keep ports
+        # on the engine's eight-cell attachment lattice.
+        left_x = min(-64, 8*((span[0]-8-2*len(inputs))//8))
+        right_x = max(64, 8*((span[2]+15+2*len(outputs))//8))
     for direction, nodes, x in (("input", inputs, left_x), ("output", outputs, right_x)):
         for i, node in enumerate(nodes):
             c = original[node].copy()
@@ -1093,7 +1087,7 @@ def render_module(
     if not architecture:
         from .tc_pin_map import check_pin_access
         check_pin_access(decoded_components, shapes)
-    if layout_mode == "constructive" and not architecture:
+    if not architecture:
         check_port_boundaries(decoded_components, shapes)
     point_net = {p: i for i, n in enumerate(geometry.nets) for p in n["endpoints"]}
     pads = {}

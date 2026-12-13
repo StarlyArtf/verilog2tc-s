@@ -102,7 +102,11 @@ class BlackboxTests(unittest.TestCase):
         _, stats = self.emit(g)
         trials = stats["search"]["packing"]
         self.assertEqual(trials[0]["order"], "source")
-        self.assertEqual(trials[-1]["order"], "consumer")
+        # Shift-based rotates change congestion. Consumer packing must
+        # still be tried before widening even when a later trial wins.
+        first_consumer = next(i for i, t in enumerate(trials) if t["order"] == "consumer")
+        self.assertEqual(trials[first_consumer]["gap"], (3, 2))
+        self.assertFalse(any(max(t["gap"]) >= 5 for t in trials[:first_consumer]))
         _, maze = route_and_emit(g, layout="maze", verbose=False)
         self.assertLess(stats["area"], maze["area"])
 

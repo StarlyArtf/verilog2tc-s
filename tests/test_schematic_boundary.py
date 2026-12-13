@@ -5,7 +5,8 @@ import unittest
 
 from verilog2tc.tc_binary import parse_circuit_bytes
 from verilog2tc.tc_binary import parse_circuit_v16
-from verilog2tc.tc_constructive import PlacementState, construct_layout
+from verilog2tc.tc_pin_placement import PlacementState
+from verilog2tc.tc_channels import route_reserved
 from verilog2tc.tc_floorplan import schematic_plan
 from verilog2tc.tc_geometry import check_geometry, footprint
 from verilog2tc.tc_hierarchical import export_hierarchy
@@ -27,7 +28,7 @@ class SchematicBoundaryTests(unittest.TestCase):
         c = graph.cc_input(1, "operand[1]")
         graph.cc_output(graph.and1(a, b), 1, "q[1]")
         graph.cc_output(graph.or1(b, c), 1, "q[0]")
-        data, _ = route_and_emit(graph, layout="constructive", verbose=False)
+        data, _ = route_and_emit(graph, layout="channels", reserve_tracks=True, verbose=False)
         components = parse_circuit_bytes(data)["components"]
         shapes = [(n, footprint(n["kind"], n["pos"], n["rot"])) for n in components]
         internal_x = [x for n, f in shapes if not n["kind"].startswith("cc_")
@@ -59,7 +60,7 @@ class SchematicBoundaryTests(unittest.TestCase):
         self.assertFalse(state.can_place(sink, (x+5, y), 0))
         self.assertTrue(state.can_place(source, plan.ports[source], 0))
         self.assertTrue(state.can_place(sink, plan.ports[sink], 0))
-        result = construct_layout(graph)
+        result = route_reserved(graph)
         for node in (source, sink):
             self.assertEqual(result.positions[node], plan.ports[node])
 
@@ -69,7 +70,7 @@ class SchematicBoundaryTests(unittest.TestCase):
         for i in range(4):
             word = graph.slice(source, i, 1)
             graph.cc_output(word, 1, f"y[{i}]")
-        layouts = [construct_layout(graph, skeleton_displacement=dx) for dx in (0, 1)]
+        layouts = [route_reserved(graph, skeleton_displacement=dx) for dx in (0, 1)]
         used = [next(t for t in result.trace["tracks"] if t["net"] == source)
                 for result in layouts]
         self.assertTrue(all(track["connected"] for track in used))
@@ -94,10 +95,10 @@ class SchematicBoundaryTests(unittest.TestCase):
         graph.cc_output(graph.concat_many(sums), 3, "sum")
         graph.cc_output(carry, 1, "carry")
         debug = {}
-        raw, _ = route_and_emit(graph, layout="constructive", verbose=False, debug=debug)
+        raw, _ = route_and_emit(graph, layout="channels", reserve_tracks=True, verbose=False, debug=debug)
         board = parse_circuit_bytes(raw)
         geometry = validate_layout(graph, board)
-        trace = debug["trace"]["constructive"]
+        trace = debug["trace"]["schematic"]
         check_port_boundaries(board["components"], geometry.footprints,
                               gaps=(trace["input_gap"], trace["output_gap"]))
 
@@ -117,7 +118,7 @@ class SchematicBoundaryTests(unittest.TestCase):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
             export = export_hierarchy(design, "top", root, "boundaries",
-                                      top_kind="foundry", layout_mode="constructive")
+                                      top_kind="foundry", layout_mode="channels")
             manifest = json.loads((root / "hierarchy.json").read_text())
             leaf = parse_circuit_v16(str(export.definitions["leaf"]))
             parent = parse_circuit_v16(str(export.top_path))

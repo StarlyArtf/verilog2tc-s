@@ -70,7 +70,7 @@ def measure(case, label, config, output):
     geometry = check_geometry(board["components"], board["wires"])
     metrics = dict(debug.get("metrics", {}))
     topology = debug.get("topology", {})
-    tracks = debug.get("trace", {}).get("constructive", {}).get("tracks", [])
+    tracks = debug.get("trace", {}).get("schematic", {}).get("tracks", [])
     buses = [track for track in tracks if track.get("kind") == "Logical Bus"]
     shapes = [
         footprint(component["kind"], component["pos"], component["rot"])

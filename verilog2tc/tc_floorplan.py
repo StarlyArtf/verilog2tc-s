@@ -526,6 +526,11 @@ class SchematicFloorplan:
     tracks: dict = field(default_factory=dict)
     canvas_trials: list = field(default_factory=list)
 
+    def bind_ports(self, interface, positions, rotations=None):
+        limits = self.core[0] - self.gaps[0] - 3, self.core[2] + self.gaps[1] + 3
+        planned = interface.place(dict(positions), limits=limits, rotations=rotations)
+        self.ports = {i: planned[i] for i in self.ports}
+
     def allows(self, node, position, shape, rotation):
         from .tc_layout_invariants import footprint_bounds
 
@@ -596,6 +601,9 @@ def schematic_plan(graph, recognition, config):
     legal = []
     # Keep whole stages intact. A folded variant must regenerate its own
     # seed geometry, boundary ports and (later) track reservations.
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(graph)
+    pin_error = None
     widths = (None, side // pitch, side * 3 // (4*pitch), side // (2*pitch), side // (3*pitch))
     seen = set()
     for width in widths:
@@ -604,7 +612,19 @@ def schematic_plan(graph, recognition, config):
         if key in seen:
             continue
         seen.add(key)
-        plan = _schematic_geometry(graph, recognition, config, groups, raw, pitch, decoder_groups, decoder_nodes)
+        trial_pitch = pitch
+        if interface and raw.slots:
+            axes = zip(*raw.slots.values())
+            span = max(max(axis)-min(axis) for axis in axes)
+            trial_pitch = max(8, min(pitch, (side-56)//max(1, span)))
+        plan = _schematic_geometry(graph, recognition, config, groups, raw, trial_pitch, decoder_groups, decoder_nodes)
+        if interface:
+            try:
+                plan.bind_ports(interface, plan.seeds)
+            except AssertionError as error:
+                pin_error = error
+                trials.append(dict(row_limit=width, fits=False, error=str(error)))
+                continue
         bounds = schematic_bounds(graph, plan.seeds | plan.ports, config)
         w, h = dimensions(bounds)
         trials.append(dict(row_limit=width, width=w, height=h, fits=max(w, h) <= side))
@@ -620,6 +640,8 @@ def schematic_plan(graph, recognition, config):
         elif closest is None or max(w, h) < max(dimensions(closest)):
             closest = bounds
     if not legal:
+        if pin_error is not None:
+            raise pin_error
         require_size(closest, target=config.canvas_target)
     _, plan, selected = min(legal, key=lambda item: item[0])
     selected["selected"] = True

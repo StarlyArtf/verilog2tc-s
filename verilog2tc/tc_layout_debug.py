@@ -153,7 +153,7 @@ def _preview(board: dict, routes: list[dict], debug: dict, graph: TCNetlist,
 
     comps = board["components"]
     failed = [p for item in debug.get("rejected", []) for p in item.get("points", ())]
-    schematic = debug.get("trace", {}).get("constructive", {})
+    schematic = debug.get("trace", {}).get("schematic", {})
     overlays = [(x, y) for x0, y0, x1, y1 in schematic.get("regions", {}).values()
                 for x, y in ((x0, y0), (x1, y1))] if semantic else []
     positions = ([p for wire in board["wires"] for p in wire["points"]]
@@ -504,7 +504,7 @@ def write_debug(
         _json(
             directory / "effective_config.json",
             config_metadata.debug_dict(
-                layout_mode=debug.get("layout_mode", "semantic")
+                layout_mode=debug.get("layout_mode", "auto")
             ),
         )
     if "search" in debug:
@@ -552,7 +552,7 @@ def write_debug(
         _json(directory / "routing.json", {"channels": trace.get("channels", []),
                                           "bus_groups": trace.get("bus_groups", {}),
                                           "global_routes": trace.get("global_routes", {}),
-                                          "schematic_tracks": trace.get("constructive", {}).get("tracks", []),
+                                          "schematic_tracks": trace.get("schematic", {}).get("tracks", []),
                                           "nets": routes})
     if svg:
         preview = _preview(board, routes, debug, graph)
@@ -566,7 +566,7 @@ def write_debug(
             (directory / "semantic_layout.svg").write_text(semantic, encoding="utf-8")
             (directory / "architecture_preview.svg").write_text(semantic, encoding="utf-8")
             (directory / "logical_to_physical.svg").write_text(_logical_mapping_svg(graph), encoding="utf-8")
-            if trace.get("constructive"):
+            if trace.get("schematic"):
                 (directory / "schematic_layout.svg").write_text(semantic, encoding="utf-8")
             if debug.get("topology") is not None:
                 (directory / "stage_topology.svg").write_text(semantic, encoding="utf-8")
@@ -598,9 +598,7 @@ def write_debug(
                     "wires": [],
                 }
 
-            floorplan_candidate = next((item for item in candidates
-                                        if item["name"] in ("semantic-wide", "semantic-tall")),
-                                       candidates[0] if candidates else None)
+            floorplan_candidate = candidates[0] if candidates else None
             compact_candidate = next((item for item in candidates if "+packed" in item["name"]),
                                      floorplan_candidate)
             stage_views = {
@@ -612,17 +610,6 @@ def write_debug(
                 image = _preview(stage, [], debug, graph, semantic=True)
                 (directory / filename).write_text(image, encoding="utf-8")
             (directory / "stage_routed.svg").write_text(preview, encoding="utf-8")
-            if debug.get("constructive") is not None:
-                constructive_preview = _preview(board, routes, debug, graph, semantic=True)
-                for filename in (
-                    "stage_anchors.svg",
-                    "stage_frontier.svg",
-                    "stage_constructive.svg",
-                    "stage_trial_routing.svg",
-                ):
-                    (directory / filename).write_text(
-                        constructive_preview, encoding="utf-8")
-                (directory / "stage_final_routed.svg").write_text(preview, encoding="utf-8")
     recognition = debug.get("recognition")
     if layout and recognition is not None:
         _json(directory / "structure_graph.json", _structure_graph(recognition, graph))
@@ -631,20 +618,15 @@ def write_debug(
         _json(directory / "area_report.json",
               analyze_area(recognition, board, debug.get("geometry"), trace,
                            debug.get("nets", {})))
-        constructive = debug.get("constructive")
-        if constructive is not None:
-            _json(directory / "placement_decisions.json", {
-                "selected": debug.get("selected"),
-                "decisions": constructive.get("decisions", []),
-            })
-            _json(directory / "constructive_trace.json", constructive)
+        if trace.get("schematic"):
+            _json(directory / "schematic_trace.json", trace["schematic"])
         topology = debug.get("topology")
         if topology is not None:
             _json(directory / "topology_trace.json", topology)
             _json(directory / "skeletons.json", topology.get("skeletons", {}))
     metrics = {**debug.get("metrics", {}), **compiler_metrics}
     metrics["recognition_seconds"] = debug.get("recognition_seconds")
-    if tracks := trace.get("constructive", {}).get("tracks"):
+    if tracks := trace.get("schematic", {}).get("tracks"):
         bus_tracks = [track for track in tracks if track["kind"] == "Logical Bus"]
         metrics["reserved_logical_bus_tracks"] = len(bus_tracks)
         metrics["used_logical_bus_tracks"] = sum(track["actual"] is not None for track in bus_tracks)

@@ -1,4 +1,4 @@
-"""Compile one Verilog design with semantic and topology layout for comparison."""
+"""Compile one Verilog design with channels and topology layout for comparison."""
 
 import argparse
 import json
@@ -21,8 +21,8 @@ def main(argv=None):
     parser.add_argument("-t", "--top", required=True)
     parser.add_argument("-o", "--output", type=Path, default=Path("out/topology"))
     parser.add_argument(
-        "-l", "--layout", nargs="+", default=("semantic", "topology"),
-        choices=("semantic", "topology"),
+        "-l", "--layout", nargs="+", default=("channels", "topology"),
+        choices=("channels", "topology"),
     )
     parser.add_argument("-c", "--config", type=Path)
     args = parser.parse_args(argv)

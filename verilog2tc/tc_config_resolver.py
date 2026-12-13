@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .tc_layout_config import (
+    LAYOUT_MODES,
     GeometryOptions,
     HierarchyOptions,
     LayoutConfig,
@@ -31,9 +32,6 @@ _EFFORT_PRESETS = {
         "placement": {
             "local_search_radius": 12,
             "candidate_limit": 16,
-            "frontier_limit": 2,
-            "constructive_beam_width": 2,
-            "constructive_candidate_limit": 16,
         },
         "topology": {
             "skeleton_access_limit": 8,
@@ -44,7 +42,6 @@ _EFFORT_PRESETS = {
             "layout_feedback_iterations": 1,
             "local_refinement_iterations": 1,
             "crossing_sweeps": 3,
-            "constructive_expansion_budget": 8000,
             "topology_expansion_budget": 6000,
             "routing_search_budget": 12000,
         },
@@ -53,9 +50,6 @@ _EFFORT_PRESETS = {
         "placement": {
             "local_search_radius": 22,
             "candidate_limit": 32,
-            "frontier_limit": 3,
-            "constructive_beam_width": 4,
-            "constructive_candidate_limit": 32,
         },
         "topology": {
             "skeleton_access_limit": 12,
@@ -66,7 +60,6 @@ _EFFORT_PRESETS = {
             "layout_feedback_iterations": 3,
             "local_refinement_iterations": 3,
             "crossing_sweeps": 6,
-            "constructive_expansion_budget": 20000,
             "topology_expansion_budget": 12000,
             "routing_search_budget": 24000,
         },
@@ -75,9 +68,6 @@ _EFFORT_PRESETS = {
         "placement": {
             "local_search_radius": 36,
             "candidate_limit": 48,
-            "frontier_limit": 4,
-            "constructive_beam_width": 6,
-            "constructive_candidate_limit": 48,
         },
         "topology": {
             "skeleton_access_limit": 20,
@@ -88,7 +78,6 @@ _EFFORT_PRESETS = {
             "layout_feedback_iterations": 5,
             "local_refinement_iterations": 5,
             "crossing_sweeps": 10,
-            "constructive_expansion_budget": 40000,
             "topology_expansion_budget": 24000,
             "routing_search_budget": 48000,
         },
@@ -145,7 +134,7 @@ class ConfigResolver:
         json_path: str | Path | None = None,
         cli_overrides: Mapping[str, Any] | None = None,
     ) -> ResolvedConfig:
-        if mode not in {"semantic", "constructive", "topology", "channels", "maze", "auto", "pcl", "blackbox", "blackbox-extreme"}:
+        if mode not in LAYOUT_MODES:
             raise ValueError(f"Unknown layout mode: {mode}")
         cli = {
             key: value for key, value in (cli_overrides or {}).items()
@@ -261,7 +250,7 @@ class ConfigResolver:
                 for item in fields(resolved.config.topology)
             )
         else:
-            # Semantic/constructive use the bridge view, not topology analysis.
+            # Other layouts use the bridge view, not topology analysis.
             paths.discard("signal_organization")
         resolved.usage.mark(*paths)
 
@@ -557,7 +546,7 @@ def _apply_new(
         raise ValueError("optimization must be an object")
     allowed_optimization = {
         "seed", "layout_feedback_iterations", "local_refinement_iterations",
-        "crossing_sweeps", "constructive_expansion_budget",
+        "crossing_sweeps",
         "topology_expansion_budget", "routing_search_budget",
         "routing_ripup_iterations", "phase_time_budgets_seconds",
         "layout_weights", "routing",

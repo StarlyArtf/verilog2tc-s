@@ -12,9 +12,9 @@ class TopologyBenchmarkTests(unittest.TestCase):
         value = graph.xor1(graph.and1(a, b), graph.or1(a, b))
         graph.cc_output(value, 1, "y")
         report = compare_layouts(
-            graph, LayoutConfig(), layouts=("semantic", "topology"),
+            graph, LayoutConfig(), layouts=("channels", "topology"),
         )
-        self.assertEqual(set(report), {"semantic", "topology"})
+        self.assertEqual(set(report), {"channels", "topology"})
         for result in report.values():
             self.assertGreater(result["area"], 0)
             self.assertGreaterEqual(result["wire_length"], 0)
@@ -23,10 +23,10 @@ class TopologyBenchmarkTests(unittest.TestCase):
             self.assertEqual(result["drc"], "pass")
             self.assertEqual(result["lvs"], "pass")
         self.assertTrue(report["topology"]["independent_completion"])
-        self.assertFalse(report["topology"]["semantic_fallback"])
+        self.assertFalse(report["topology"]["channels_fallback"])
         self.assertIn("pin_driven", report["topology"]["strategy_counts"])
         self.assertIn("skeleton_driven", report["topology"]["strategy_counts"])
-        relative = report["topology"]["relative_to_semantic"]
+        relative = report["topology"]["relative_to_channels"]
         self.assertIn("area_delta", relative)
         self.assertIn("wire_length_delta", relative)
         self.assertIn("runtime_delta_seconds", relative)

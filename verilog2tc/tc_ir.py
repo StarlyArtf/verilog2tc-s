@@ -59,6 +59,7 @@ class TCNetlist:
         self._optimize = optimize
         self.name = name
         self.nodes: list[dict] = []
+        self.optimizer_report = {}
         self.signal_bits: dict[int, tuple[tuple[str, int, int], ...]] = {}
         self.instance_paths: dict[int, tuple[str, ...]] = {}
         self.provenance: dict[int, dict] = {}
@@ -376,11 +377,35 @@ class TCNetlist:
     def asr(self, a: int, sh: int, bits: int) -> int:
         return self._comb("asr", bits, [a, sh], out_bits=bits)
 
+    def _rotate(self, a, sh, bits, *, left):
+        """Lower explicit rotate helpers without emitting the game's ROL/ROR."""
+        if bits == 1:
+            return a
+        sw = self.out_width(sh)
+        if bits & (bits - 1) == 0:
+            width = bits.bit_length() - 1
+            if sw > width:
+                sh = self.slice(sh, 0, width)
+            elif sw < width:
+                sh = self.concat2(sh, self.const(0, width - sw))
+            # For s=0 both shifts yield a, and a | a == a.
+            back = self.neg(sh, width)
+        else:
+            width = max(sw, bits.bit_length())
+            modulus = self.const(bits, width)
+            if sw < width:
+                sh = self.concat2(sh, self.const(0, width - sw))
+            else:
+                sh = self.mod(sh, modulus, width)
+            back = self.sub(modulus, sh, width)
+        l, r = (sh, back) if left else (back, sh)
+        return self.orw(self.lsl(a, l, bits), self.lsr(a, r, bits), bits)
+
     def rol(self, a: int, sh: int, bits: int) -> int:
-        return self._comb("rol", bits, [a, sh], out_bits=bits)
+        return self._rotate(a, sh, bits, left=True)
 
     def ror(self, a: int, sh: int, bits: int) -> int:
-        return self._comb("ror", bits, [a, sh], out_bits=bits)
+        return self._rotate(a, sh, bits, left=False)
 
     # ---------------- Bitwise (Word & Bit) ----------------
     def andw(self, a: int, b: int, bits: int) -> int:
@@ -432,7 +457,7 @@ class TCNetlist:
                      for index in range(len(offsets)))
 
     # ---------------- Graph Optimization & Checks ----------------
-    def prune_unused(self) -> "TCNetlist":
+    def prune_unused(self, *, placement_order=None) -> "TCNetlist":
         """Remove all nodes that cannot reach any cc_output (and preserve all cc_input)."""
         reachable = set()
         stack = [n["id"] for n in self.nodes if n["kind"] in ("cc_output", "cc_input")]
@@ -456,7 +481,12 @@ class TCNetlist:
                          if n["kind"] == DECODER_PIN and n["inputs"][0] in reachable)
         old_to_new = {}
         new_g = TCNetlist(name=self.name, optimize=self._optimize)
-        for n in self.nodes:
+        # Preserve source order for equal-cost layout tie breaks after rewrites.
+        ordered = self.nodes
+        if placement_order:
+            ordered = sorted(ordered, key=lambda n: placement_order.get(n["id"], n["id"]))
+        new_g.optimizer_report = self.optimizer_report.copy()
+        for n in ordered:
             if n["id"] in reachable:
                 new_id = len(new_g.nodes)
                 old_to_new[n["id"]] = new_id

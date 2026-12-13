@@ -91,7 +91,7 @@ class HierarchicalExportTests(unittest.TestCase):
             self.assertNotEqual(manifest["top_layout"]["layout"], "")
             self.assertNotEqual(manifest["definitions"]["leaf"]["layout"]["layout"], "")
 
-    def test_hierarchy_can_use_constructive_layout_for_every_module(self):
+    def test_hierarchy_can_use_channels_layout_for_every_module(self):
         design = {"modules": {
             "leaf": {
                 "ports": {"a": port("input", [2]), "y": port("output", [3])},
@@ -105,14 +105,14 @@ class HierarchicalExportTests(unittest.TestCase):
         }}
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
-            export_hierarchy(design, "top", root, "constructive-check",
-                             layout_mode="constructive")
+            export_hierarchy(design, "top", root, "channels-check",
+                             layout_mode="channels")
             manifest = json.loads((root / "hierarchy.json").read_text(encoding="utf-8"))
-            self.assertTrue(manifest["top_layout"]["layout"].startswith("constructive"))
+            self.assertTrue(manifest["top_layout"]["layout"].startswith(("balanced-", "layered-", "regional-", "channels", "structured-")))
             self.assertTrue(manifest["definitions"]["leaf"]["layout"]["layout"]
-                            .startswith("constructive"))
+                            .startswith(("balanced-", "layered-", "regional-", "channels", "structured-")))
 
-    def test_each_hierarchy_artifact_records_semantic_layout(self):
+    def test_each_hierarchy_artifact_records_auto_layout(self):
         design = {"modules": {
             "leaf": {
                 "ports": {"a": port("input", [2]), "y": port("output", [3])},
@@ -135,9 +135,9 @@ class HierarchicalExportTests(unittest.TestCase):
             self.assertEqual(manifest["definitions"]["leaf"]["file"],
                              "schematics/foundry/verilog2tc/semantic-check/leaf/circuit.data")
             self.assertEqual(root / manifest["definitions"]["leaf"]["file"], result.definitions["leaf"])
-            self.assertTrue(manifest["top_layout"]["layout"].startswith("semantic"))
+            self.assertTrue(manifest["top_layout"]["layout"].startswith(("topology-", "balanced-", "regional-", "maze", "pcl-")))
             self.assertTrue(manifest["definitions"]["leaf"]["layout"]["layout"]
-                            .startswith("semantic"))
+                            .startswith(("topology-", "balanced-", "regional-", "maze", "pcl-")))
 
     def test_foundry_top_is_default_and_keeps_child_and_public_pins(self):
         design = {"modules": {

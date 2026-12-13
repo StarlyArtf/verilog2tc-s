@@ -1,4 +1,4 @@
-"""Deterministic semantic-versus-topology layout measurements."""
+"""Deterministic channels-versus-topology layout measurements."""
 
 import time
 
@@ -9,7 +9,7 @@ from .tc_route import route_and_emit
 
 def compare_layouts(
     graph, config: LayoutConfig | None = None, *,
-    layouts=("semantic", "topology"), observer=None,
+    layouts=("channels", "topology"), observer=None,
 ):
     """Run requested strategies through the complete DRC/LVS export path."""
     config = config or LayoutConfig()
@@ -38,8 +38,8 @@ def compare_layouts(
             "independent_completion": (
                 not fallback if requested == "topology" else None
             ),
-            "semantic_fallback": (
-                fallback and stats["layout"].startswith("semantic")
+            "channels_fallback": (
+                fallback and stats["layout"].startswith("channels")
                 if requested == "topology" else None
             ),
             "fallback_selected_layout": stats["layout"] if fallback else None,
@@ -70,17 +70,17 @@ def compare_layouts(
         }
         if observer is not None:
             observer(requested, blob, stats, debug, elapsed)
-    if "semantic" in report and "topology" in report:
-        semantic, topology = report["semantic"], report["topology"]
-        report["topology"]["relative_to_semantic"] = {
-            "area_delta": topology["area"] - semantic["area"],
-            "area_ratio": topology["area"] / max(1, semantic["area"]),
-            "wire_length_delta": topology["wire_length"] - semantic["wire_length"],
-            "wire_bends_delta": topology["wire_bends"] - semantic["wire_bends"],
-            "wire_crossings_delta": topology["wire_crossings"] - semantic["wire_crossings"],
+    if "channels" in report and "topology" in report:
+        channels, topology = report["channels"], report["topology"]
+        report["topology"]["relative_to_channels"] = {
+            "area_delta": topology["area"] - channels["area"],
+            "area_ratio": topology["area"] / max(1, channels["area"]),
+            "wire_length_delta": topology["wire_length"] - channels["wire_length"],
+            "wire_bends_delta": topology["wire_bends"] - channels["wire_bends"],
+            "wire_crossings_delta": topology["wire_crossings"] - channels["wire_crossings"],
             "dead_space_delta": (
-                topology["bounding_box_dead_space"] - semantic["bounding_box_dead_space"]
+                topology["bounding_box_dead_space"] - channels["bounding_box_dead_space"]
             ),
-            "runtime_delta_seconds": topology["layout_seconds"] - semantic["layout_seconds"],
+            "runtime_delta_seconds": topology["layout_seconds"] - channels["layout_seconds"],
         }
     return report

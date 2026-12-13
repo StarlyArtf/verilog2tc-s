@@ -12,7 +12,7 @@ from .tc_affinity_placement import (
 )
 
 from .tc_binary import build_nets
-from .tc_constructive import PinCandidate, PlacementState, generate_pin_candidates
+from .tc_pin_placement import PinCandidate, PlacementState, generate_pin_candidates
 from .tc_floorplan import plan
 from .tc_geometry import footprint
 from .tc_layout_config import LayoutConfig
@@ -74,6 +74,9 @@ def _port_rows(port_count):
 
 
 def _place_ports(graph, positions):
+    from .tc_pin_map import pin_plan
+    if interface := pin_plan(graph):
+        return interface.place(dict(positions), margin=8)
     internal = [
         positions[node] for node in positions
         if graph.nodes[node]["kind"] not in {"cc_input", "cc_output"}
@@ -173,6 +176,23 @@ def materialize_floorplan(
             else min_gap
         )
 
+    from .tc_pin_map import pin_plan
+    if pin_plan(graph):
+        from .tc_channels import _equalize
+        if len(graph.nodes) > 128 and (floorplan.equidistant_x or floorplan.equidistant_y):
+            # Preserve rigid relative shapes when a boundary-driven floorplan
+            # combines multiple repeated groups on the same rows.
+            from .tc_workshop import SIDE
+            px = min(20, (SIDE - 64) // len(columns))
+            py = min(16, (SIDE - 44) // len(rows))
+            if px >= max(column_sizes) and py >= max(row_sizes):
+                return _place_ports(graph, {n: (column_index[x]*px, row_index[y]*py)
+                                            for n, (x, y) in slots.items()})
+        for starts, groups in ((column_start, floorplan.equidistant_x),
+                               (row_start, floorplan.equidistant_y)):
+            gaps = _equalize([b - a for a, b in zip(starts, starts[1:])] + [0], groups)
+            for i in range(1, len(starts)):
+                starts[i] = starts[i-1]+gaps[i-1]
     positions = {}
     for node, (x, y) in slots.items():
         x0, y0, _, _ = extents[node]
@@ -230,6 +250,9 @@ def _route_positions(graph, positions, rotations, config, *, pad=6, seed_wires=(
     from .tc_route import MazeRouter, build_tc_comps
     from .tc_workshop import require_size, bounds
 
+    from .tc_pin_map import pin_plan
+    if interface := pin_plan(graph):
+        interface.place(positions, rotations=rotations, margin=8)
     if config.canvas_target == "foundry":
         require_size(bounds(build_tc_comps(graph, positions, rotations=rotations), ()))
     router = MazeRouter(
@@ -1644,8 +1667,10 @@ def layout_topology(
     )
     has_decoder = any(node["kind"] == "decoder_pin" for node in graph.nodes)
     flat_limit = config.topology.flat_leaf_component_limit
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(graph)
     connectivity_driven = (
-        len(graph.nodes) <= flat_limit
+        not interface and len(graph.nodes) <= flat_limit
         and not regular and not sequential and not has_decoder
     )
     route_trace = {}
@@ -1677,7 +1702,7 @@ def layout_topology(
         "selected_pattern_id": None,
         "selected_pattern_kind": None,
     }
-    if len(graph.nodes) <= flat_limit:
+    if not interface and len(graph.nodes) <= flat_limit:
         pattern_selected, pattern_trace = _select_pattern_candidate(
             graph, recognition, patterns, config,
             eligible_kinds={"fork", "join", "fork_join", "spine", "bundle"},
@@ -1831,7 +1856,7 @@ def layout_topology(
             graph, affinity, positions, rotations, recognition=recognition,
             allow_rotations=config.placement.allow_rotations,
         )
-    if pattern_selected is None and len(graph.nodes) <= flat_limit:
+    if not interface and pattern_selected is None and len(graph.nodes) <= flat_limit:
         trial_rotations = rotations.copy()
         try:
             positions, routing_seeds, local_pattern_trace = _apply_local_pattern_candidates(

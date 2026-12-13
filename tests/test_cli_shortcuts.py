@@ -13,10 +13,10 @@ class CommandShortcutsTests(unittest.TestCase):
     def test_short_flat_flags_match_existing_flags(self):
         common = ["test.v", "-o", "out"]
         with patch("verilog2tc.cli.compile_verilog_to_tc") as compile_board:
-            longhand = common + ["--verify", "--cycles", "42", "--layout", "constructive",
+            longhand = common + ["--verify", "--cycles", "42", "--layout", "channels",
                                  "--layout-style", "compact", "--layout-debug",
                                  "--routing-debug", "--export-svg"]
-            shorthand = common + ["-v", "-n", "42", "-l", "constructive", "-s", "compact", "--debug"]
+            shorthand = common + ["-v", "-n", "42", "-l", "channels", "-s", "compact", "--debug"]
             self.assertEqual(main(longhand), 0)
             original = compile_board.call_args
             self.assertEqual(main(shorthand), 0)

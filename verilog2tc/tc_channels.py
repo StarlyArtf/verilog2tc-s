@@ -132,11 +132,18 @@ def route_channels(
     escapes = [pin_escape] * len(columns)
     for column, _ in memories:
         escapes[column] = pin_escape + 13
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(graph)
+    external = interface.specs if interface else {}
     terminals = defaultdict(list)
     drivers = {}
     for node in graph.nodes:
         nid, kind = node["id"], node["kind"]
         column, row = slots[nid]
+        if nid in external:
+            # Reserve independent terminal columns before band assignment.
+            column = -1 if kind == "cc_input" else len(columns)
+            row = max(0, min(height-1, height//2 + interface.rows[nid]//row_pitch))
         inputs, output = PIN_LAYOUT[kind]
         for source, (dx, dy) in zip(node["inputs"], inputs, strict=True):
             terminals[source].append(Terminal(nid, column, row, dx, dy + offsets[nid]))
@@ -163,7 +170,8 @@ def route_channels(
                 continue
             driver = drivers[net]
             sink = next(pin for pin in pins if pin != driver)
-            if (sink.column == driver.column + 1 and sink.row == driver.row
+            if (sink.node not in external and driver.node not in external
+                    and sink.column == driver.column + 1 and sink.row == driver.row
                     and sink.dy == driver.dy and driver.dx > 0 and sink.dx < 0):
                 straight[net] = driver, sink
                 del nets[net]
@@ -247,6 +255,8 @@ def route_channels(
         band, lane = horizontal[net]
         trunk_y = band_y[band] + lane * pitch
         for pin in pins:
+            if pin.node in external:
+                continue
             side = int(pin.dx > 0)
             y = row_y[pin.row] + pin.dy
             lo, hi = sorted((y, trunk_y))
@@ -284,6 +294,48 @@ def route_channels(
         node: (column_x[column] - x_offset, row_y[row] + offsets[node] - y_offset)
         for node, (column, row) in slots.items()
     }
+    if interface:
+        # Keep horizontal escapes clear of other I/O joins. Select the
+        # subcell before any wires are drawn; every row retains its slot.
+        joins_by_side = defaultdict(set)
+        for net, pins in nets.items():
+            band, lane = horizontal[net]
+            for pin in pins:
+                if pin.node in external:
+                    joins_by_side[pin.column].add(band_y[band] + lane*pitch - y_offset)
+        edges = {}
+        internal = {col for node, (col, _) in slots.items() if node not in external}
+        for side, col, sign in (("input", -1, -1), ("output", len(columns), 1)):
+            members = [i for i in external if external[i]["direction"] == side]
+            # Leave the full internal channel field intact.
+            edge = (min((column_x[c]-left_space[c] for c in internal), default=x_offset)
+                    if sign < 0 else max((column_x[c]+right_space[c] for c in internal), default=x_offset))
+            edges[side] = edge-x_offset + sign * (max(0,len(members)-1)*pitch + pin_escape)
+        for origin in range(0, 2*len(external)+9):
+            shift = (origin+1)//2 * (-1 if origin%2 else 1)
+            adjust = {}
+            for i, spec in external.items():
+                side = -1 if spec["direction"] == "input" else len(columns)
+                delta = next((k for k in range(4)
+                              if interface.rows[i]+shift+k not in joins_by_side[side]), None)
+                if delta is None:
+                    break
+                adjust[i] = delta
+            else:
+                break
+        else:
+            raise AssertionError("No free channel escape within assigned pin rows")
+        interface.place(positions, limits=(edges["input"], edges["output"]),
+                        y_origin=shift, row_adjust=adjust)
+        for side, sign in (("input", -1), ("output", 1)):
+            group = [i for i in external if external[i]["direction"] == side]
+            if not group:
+                continue
+            # Each external rail belongs to one port. Its entire span is
+            # outside the core, so internal tracks never need a second route.
+            boundary = min(sign*positions[i][0] for i in group)
+            for j, i in enumerate(sorted(group, key=positions.get)):
+                rails[i] = sign * (boundary - pin_escape - j*pitch)
     wires = []
     for net, (driver,sink) in straight.items():
         points = [(positions[p.node][0]+p.dx, positions[p.node][1]+p.dy-offsets[p.node]) for p in (driver,sink)]
@@ -294,10 +346,14 @@ def route_channels(
         segments = []
         joins = []
         for pin in pins:
-            lane, y, trunk_y = rails[pin]
-            cx, _ = positions[pin.node]
-            rail_offset = escapes[pin.column] + lane * pitch
-            x = cx + (rail_offset if pin.dx > 0 else -rail_offset)
+            cx, cy = positions[pin.node]
+            if pin.node in external:
+                band, lane = horizontal[net]
+                x, y, trunk_y = rails[pin.node], cy+y_offset, band_y[band]+lane*pitch
+            else:
+                lane, y, trunk_y = rails[pin]
+                rail_offset = escapes[pin.column] + lane * pitch
+                x = cx + (rail_offset if pin.dx > 0 else -rail_offset)
             corner = (x, y - y_offset)
             join = (x, trunk_y - y_offset)
             segments.append(((cx + pin.dx, y - y_offset), corner))
@@ -331,3 +387,59 @@ def route_channels(
         }
         trace["global_routes"].update({net: {"direct": True} for net in straight})
     return positions, wires
+
+
+@dataclass
+class ReservedChannels:
+    positions: dict
+    wires: list
+    trace: dict
+
+
+def route_reserved(graph, config=None, *, recognition=None, skeleton_displacement=0):
+    """Route a fixed macro floorplan for owned decoder pads and topology compaction."""
+    from .tc_floorplan import schematic_plan, widen_schematic_channel
+    from .tc_route import MazeRouter
+    from .tc_routing_skeleton import reserve_schematic_tracks
+    from .tc_structure import recognize
+
+    config = config or LayoutConfig()
+    recognition = recognition or recognize(graph)
+    nets = recognition.nets
+    plan = schematic_plan(graph, recognition, config)
+    widening = None
+    for attempt in range(2):
+        positions = plan.seeds | plan.ports
+        plan.tracks = reserve_schematic_tracks(
+            graph, recognition, plan, displacement=skeleton_displacement, weights=config.routing.weights,
+        )
+        router = MazeRouter(graph, positions, pad=max(12, len(plan.tracks)*2+8),
+                            config=config, nets=nets, tracks=plan.tracks)
+        # The bundle already owns ordered lanes. Let local branches escape
+        # before unrelated high-fanout nets occupy the remaining approaches.
+        has_bundle = any(t.kind == "Logical Bus" for t in plan.tracks.values())
+        ok, _ = router.route_all(config.routing.ripup_iterations,
+                                 fanout_first=False if has_bundle else None)
+        repaired = False
+        if not ok and config.hierarchy.local_fallback:
+            repaired = ok = router.repair_schematic_channels()
+        if ok:
+            break
+        widened = None if attempt or not config.hierarchy.local_fallback else widen_schematic_channel(
+            plan, positions, nets, router.failed_nets)
+        if not widened:
+            raise RuntimeError(f"Reserved channel routing failed for nets {router.failed_nets}")
+        plan, _, widening = widened
+        from .tc_pin_map import pin_plan
+        if interface := pin_plan(graph):
+            plan.bind_ports(interface, plan.seeds)
+    refinement = router.refine_schematic_routes(
+        min(config.layout.placement_iterations, config.routing.ripup_iterations))
+    trace = {
+        "regions": plan.debug_regions(), "internal_bounds": plan.core, "region_of": plan.region_of,
+        "input_gap": plan.gaps[0], "output_gap": plan.gaps[1], "canvas_trials": plan.canvas_trials,
+        "channel_repair": repaired, "widened_channel": widening,
+        "route_refinement": refinement,
+        "tracks": [t.report(router.guided_spans.get(n)) for n, t in plan.tracks.items()],
+    }
+    return ReservedChannels(positions, router.export_wires(), trace)

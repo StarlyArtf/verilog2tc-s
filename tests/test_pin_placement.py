@@ -1,25 +1,21 @@
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from verilog2tc.tc_constructive import (
+from verilog2tc.tc_channels import route_reserved
+from verilog2tc.tc_pin_placement import (
     PlacementState,
-    construct_layout,
     evaluate_candidate,
     generate_pin_candidates,
 )
 from verilog2tc.tc_geometry import footprint
 from verilog2tc.tc_ir import TCNetlist
-from verilog2tc.tc_layout_debug import write_debug
-from verilog2tc.tc_route import route_and_emit
 from verilog2tc.tc_routing_skeleton import SchematicTrack
 from verilog2tc.tc_structure import recognize
 from tools.benchmark_topology_builtins import chain
 
 
-class ConstructivePlacementTests(unittest.TestCase):
+class PinPlacementTests(unittest.TestCase):
     def test_placed_output_pin_derives_direct_candidate(self):
         g = TCNetlist("pin_candidate")
         source = g.cc_input(1, "a")
@@ -119,68 +115,20 @@ class ConstructivePlacementTests(unittest.TestCase):
 
         self.assertIsNone(result)
 
-    def test_small_constructive_layout_returns_complete_real_geometry(self):
-        g = TCNetlist("constructive_small")
+    def test_small_reserved_layout_returns_complete_real_geometry(self):
+        g = TCNetlist("reserved_small")
         a = g.cc_input(1, "a")
         b = g.cc_input(1, "b")
         first = g.and1(a, b)
         second = g.or1(a, b)
         result = g.xor1(first, second)
         g.cc_output(result, 1, "y")
-        layout = construct_layout(g, beam_width=4)
+        layout = route_reserved(g)
         self.assertCountEqual(layout.positions, range(len(g.nodes)))
-        self.assertEqual(layout.fallback_components, 0)
         self.assertTrue(layout.wires)
-        self.assertTrue(layout.decisions)
 
-    def test_recovery_reports_components_actually_placed_at_reserved_seeds(self):
-        layout = construct_layout(
-            chain(), beam_width=1, max_expansions=1, allow_recovery=True,
-        )
-        recovered = [
-            decision for decision in layout.decisions
-            if decision.get("reason") == "reserved fallback geometry"
-        ]
-        self.assertGreater(layout.fallback_components, 0)
-        self.assertEqual(layout.fallback_components, len(recovered))
-        self.assertEqual(
-            layout.trace["fallback_components"], layout.fallback_components,
-        )
-        self.assertEqual(
-            layout.trace["fallback_component_ids"],
-            sorted(decision["component_id"] for decision in recovered),
-        )
-
-    def test_constructive_mode_exports_validation_ready_circuit_data(self):
-        g = TCNetlist("constructive_export")
-        a = g.cc_input(1, "a")
-        b = g.cc_input(1, "b")
-        result = g.xor1(g.and1(a, b), g.or1(a, b))
-        g.cc_output(result, 1, "y")
-        debug = {}
-        blob, stats = route_and_emit(
-            g, layout="constructive", verbose=False, config=None, debug=debug,
-        )
-        self.assertEqual(stats["layout"], "constructive-beam")
-        self.assertTrue(blob)
-        self.assertEqual(debug["metrics"]["unconnected_pins"], 0)
-        self.assertTrue(debug["constructive"]["decisions"])
-        with TemporaryDirectory() as scratch:
-            directory = Path(scratch)
-            write_debug(directory, debug, g, layout=True, routing=True, svg=True)
-            expected = {
-                "placement_decisions.json",
-                "constructive_trace.json",
-                "stage_anchors.svg",
-                "stage_frontier.svg",
-                "stage_constructive.svg",
-                "stage_trial_routing.svg",
-                "stage_final_routed.svg",
-            }
-            self.assertTrue(expected <= {path.name for path in directory.iterdir()})
-
-    def test_constructive_carry_chain_reuses_one_slice_geometry(self):
-        g = TCNetlist("constructive_ripple")
+    def test_reserved_carry_chain_reuses_one_slice_geometry(self):
+        g = TCNetlist("reserved_ripple")
         a = g.cc_input(3, "a")
         b = g.cc_input(3, "b")
         carry = g.cc_input(1, "carry_in")
@@ -193,7 +141,7 @@ class ConstructivePlacementTests(unittest.TestCase):
             carry = g.or1(g.and1(lhs, rhs), g.and1(propagate, carry))
         g.cc_output(g.concat_many(total), 3, "sum")
         g.cc_output(carry, 1, "carry")
-        layout = construct_layout(g, beam_width=4, max_expansions=12000)
+        layout = route_reserved(g)
         found = recognize(g)
         chain = next(s for s in found.structures if s.kind == "carry_chain")
         shapes = []
@@ -203,8 +151,8 @@ class ConstructivePlacementTests(unittest.TestCase):
                                  layout.positions[node][1]-base[1]) for node in nodes))
         self.assertEqual(len(set(shapes)), 1)
 
-    def test_constructive_register_bank_keeps_uniform_pitch(self):
-        g = TCNetlist("constructive_bank")
+    def test_reserved_register_bank_keeps_uniform_pitch(self):
+        g = TCNetlist("reserved_bank")
         enable = g.cc_input(1, "enable")
         data = g.cc_input(4, "data")
         registers = []
@@ -213,22 +161,7 @@ class ConstructivePlacementTests(unittest.TestCase):
             g.instance_paths[register] = (f"registers[{bit}]",)
             registers.append(register)
             g.cc_output(register, 1, f"q{bit}")
-        layout = construct_layout(g, beam_width=4, max_expansions=12000)
+        layout = route_reserved(g)
         positions = [layout.positions[node] for node in registers]
         pitches = [(b[0]-a[0], b[1]-a[1]) for a, b in zip(positions, positions[1:])]
         self.assertEqual(len(set(pitches)), 1)
-
-    def test_constructive_budget_exhaustion_is_explicit(self):
-        g = TCNetlist("budget")
-        a = g.cc_input(1, "a")
-        b = g.cc_input(1, "b")
-        for index in range(6):
-            node = g.xor1(a if index % 2 == 0 else b, g.not1(a))
-            g.cc_output(node, 1, f"y{index}")
-        with self.assertRaisesRegex(RuntimeError, "exhausted"):
-            construct_layout(g, beam_width=1, max_expansions=1,
-                             allow_recovery=False)
-
-
-if __name__ == "__main__":
-    unittest.main()

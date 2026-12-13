@@ -12,8 +12,8 @@ sys.path.insert(0, ROOT)
 from verilog2tc.cli import compile_verilog_to_tc
 
 TESTS = [
-    ("test_alu.v", "full_alu", 200, {"add", "mul", "div", "mod", "inc", "neg", "lsl", "lsr", "asr", "rol", "ror", "and_word", "or_word", "xor_word", "not_word", "nand_word", "nor_word", "xnor_word", "equal", "less_u", "less_s", "mux_word"}),
-    ("test_bitops.v", "bitops_unit", 200, {"clz", "ctz", "rol", "ror", "switch_word", "mux_word", "and_bit", "or_bit"}),
+    ("test_alu.v", "full_alu", 200, {"add", "mul", "div", "mod", "inc", "neg", "lsl", "lsr", "asr", "and_word", "or_word", "xor_word", "not_word", "nand_word", "nor_word", "xnor_word", "equal", "less_u", "less_s", "mux_word"}),
+    ("test_bitops.v", "bitops_unit", 200, {"clz", "ctz", "lsl", "lsr", "switch_word", "mux_word", "and_bit", "or_bit"}),
     ("test_counter_fsm.v", "counter_fsm", 200, {"counter", "register_word", "register_bit", "add"}),
 ]
 
@@ -34,6 +34,8 @@ def main():
             verbose=True,
         )
         used = set(stats["kind_counts"].keys())
+        if used & {"rol", "ror"}:
+            raise AssertionError(f"Native rotate emitted in {top}")
         all_kinds |= used
         missing = must_have - used
         if missing:

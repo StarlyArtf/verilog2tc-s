@@ -181,7 +181,7 @@ class ConfigResolverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(ValueError, "cannot mix"):
                 ConfigResolver.resolve(
-                    mode="semantic", json_path=self._write(root, document)
+                    mode="channels", json_path=self._write(root, document)
                 )
 
     def test_debug_lists_explicit_fields_not_used_by_selected_mode(self):
@@ -192,10 +192,10 @@ class ConfigResolverTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as root:
             resolved = ConfigResolver.resolve(
-                mode="semantic", json_path=self._write(root, document)
+                mode="channels", json_path=self._write(root, document)
             )
         resolved.usage.mark("geometry.preferred_component_gap")
-        debug = resolved.debug_dict(layout_mode="semantic")
+        debug = resolved.debug_dict(layout_mode="channels")
 
         self.assertIn("topology.consumer_similarity_threshold", debug["unused"])
         self.assertNotIn("geometry.preferred_component_gap", debug["unused"])

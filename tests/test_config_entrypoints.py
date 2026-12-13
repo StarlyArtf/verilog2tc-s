@@ -38,28 +38,28 @@ class ConfigEntryPointTests(unittest.TestCase):
             self.assertEqual(resolved.config.optimization.seed, 77)
             self.assertEqual(resolved.sources["objective"], "cli:objective")
 
-    def test_semantic_debug_marks_topology_only_override_unused(self):
+    def test_channels_debug_marks_topology_only_override_unused(self):
         resolved = ConfigResolver.resolve(
-            mode="semantic",
+            mode="channels",
             cli_overrides={"objective": "compact"},
         )
         resolved.usage.mark("objective")
         with tempfile.TemporaryDirectory() as root:
             write_debug(
-                Path(root), {"config_metadata": resolved}, graph=None,
+                Path(root), {"config_metadata": resolved, "layout_mode": "channels"}, graph=None,
                 layout=False, routing=False, svg=False,
             )
             debug = json.loads(
                 (Path(root) / "effective_config.json").read_text(encoding="utf-8")
             )
-        self.assertEqual(debug["layout_mode"], "semantic")
+        self.assertEqual(debug["layout_mode"], "channels")
         self.assertIn("objective", debug["used"])
 
     def test_compact_topology_resolves_before_loading_rtl(self):
         from verilog2tc import tc_topology_compaction as compaction
 
         compact_main = compaction.main
-        resolved = ConfigResolver.resolve(mode="constructive")
+        resolved = ConfigResolver.resolve(mode="channels")
         with tempfile.TemporaryDirectory() as root, \
                 patch.object(
                     compaction.ConfigResolver, "resolve", return_value=resolved
@@ -71,7 +71,7 @@ class ConfigEntryPointTests(unittest.TestCase):
                     "test.v", "-t", "top", "-o", str(Path(root) / "out"),
                     "--local-geometry", "--effort", "thorough",
                 ])
-            self.assertEqual(resolve.call_args.kwargs["mode"], "constructive")
+            self.assertEqual(resolve.call_args.kwargs["mode"], "channels")
             self.assertEqual(resolve.call_args.kwargs["cli_overrides"]["effort"], "thorough")
 
 

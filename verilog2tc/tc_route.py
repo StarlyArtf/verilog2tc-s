@@ -28,19 +28,18 @@ from .tc_ram import decode_ram
 from .tc_recovery import StructureFailure, channel_recovery, failure_code, recovery_event
 from .tc_binary import build_custom_component_header, parse_circuit_bytes, serialize_circuit_v16
 from .tc_channels import route_channels
-from .tc_floorplan import plan as plan_floorplan
 from .tc_geometry import MAX_COORD, MIN_COORD, check_geometry, cleanup_wires, footprint
 from .tc_ir import TCNetlist
-from .tc_layout_config import LayoutConfig
+from .tc_layout_config import LAYOUT_MODES, LayoutConfig
 from .tc_layout_metrics import evaluate_layout
 from .tc_place import layered_columns, place_compact_grid, refine_columns
-from .tc_primitives import DECODER_PINS, GATE_VARIANT_KINDS
+from .tc_primitives import DECODER_PIN, DECODER_PINS, GATE_VARIANT_KINDS
 from .tc_semantic_metrics import measure as measure_semantic, semantic_cost
 from .tc_structure import recognize
 from .tc_topology import Net, analyze_nets
 from .tc_validation import validate_layout
 from .tc_strategy import candidate_cost, quality, search_plan
-from .tc_workshop import WorkshopError, bounds, center, center_offset, dimensions, check_canvas, require_size, translate_guides
+from .tc_workshop import bounds, center, center_offset, dimensions, check_canvas, require_size, translate_guides
 
 
 class RoutingFailure(RuntimeError):
@@ -73,6 +72,8 @@ class MazeRouter:
         self.pin_escape_failures = defaultdict(int)
         self.expansion_limit = None
         self.tracks = tracks or {}
+        from .tc_pin_map import pin_plan
+        self.quick_escape = bool(pin_plan(g) and len(g.nodes) > 128)
         self.guided_spans = {}
         self.cluster_plans = {}
         self.routed_clusters = {}
@@ -276,7 +277,7 @@ class MazeRouter:
         nearest = sorted(sources, key=lambda p: (abs(p[0] - tx) + abs(p[1] - ty), p))[:4]
         fast = [p for source in nearest if (p := self._quick_path(net_id, source, target))]
         fallback = min(fast, default=None)
-        if self.tracks:
+        if self.tracks or self.quick_escape:
             if not fallback:
                 fallback = min((p for source in nearest
                                 if (p := self._quick_path(net_id, source, target, escape=True))),
@@ -919,10 +920,24 @@ def route_maze(g: TCNetlist, verbose: bool, config: LayoutConfig | None = None,
         nets = analyze_nets(g)
     failed = ()
     points = ()
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(g)
+    rigid = None
+    if interface and n_mid > 128:
+        from .tc_strategy import structured_columns
+        rigid = structured_columns(g, recognize(g, nets), config, base_cols)
+        # Dense rigid banks need substantially more room for escape than the
+        # compact grid. Allocate space before the first maze search.
+        density = max(1, math.isqrt(n_mid)//2)
+        candidates.insert(0, (base_cols, 10+density, 8+density, 14))
     for cols_t, px, py, pad in candidates[:config.layout.layout_feedback_iterations]:
         px = max(px, config.layout.layer_spacing + 7)
         py = max(py, config.layout.component_spacing + 3)
         pos = place_compact_grid(g, cols_target=cols_t, pitch_x=px, pitch_y=py)
+        if rigid:
+            pos = {i: (x*px, y*py) for i, (x, y) in rigid.slots.items()}
+        if interface:
+            interface.place(pos, margin=pad)
         try:
             if config.canvas_target == "foundry":
                 require_size(bounds(build_tc_comps(g, pos), ()))
@@ -1093,32 +1108,8 @@ def _select_candidates(candidates: list[Candidate], layout: str) -> list[Candida
             candidate.score,
             candidate.name,
         ))
-    if layout != "semantic":
-        return sorted(candidates, key=lambda candidate: (
-            mandatory(candidate), candidate.score, candidate.name))
-    legal = [candidate for candidate in candidates if mandatory(candidate) == 0]
-    if not legal:
-        legal = list(candidates)
-    packed = [candidate for candidate in legal if "+packed" in candidate.name]
-    if not packed:
-        return sorted(candidates, key=lambda candidate: (
-            mandatory(candidate), candidate.score, candidate.name))
-    best_packed = min(packed, key=lambda candidate: (candidate.score, candidate.name))
-    packed_area = max(1, best_packed.metrics["width"] * best_packed.metrics["height"])
-
-    def selection_score(candidate):
-        score = candidate.score
-        area = max(1, candidate.metrics["width"] * candidate.metrics["height"])
-        if ("+packed" not in candidate.name and area > packed_area * 1.6
-                and candidate.score <= best_packed.score + 0.06):
-            # The exact semantic scores are normalized and can hide a 3x global
-            # area expansion. Prefer the legal compact legalization when the
-            # architecture loss is small; both still passed DRC/LVS.
-            return max(score, best_packed.score) + 1e-6
-        return score
-
     return sorted(candidates, key=lambda candidate: (
-        mandatory(candidate), selection_score(candidate), candidate.score, candidate.name))
+        mandatory(candidate), candidate.score, candidate.name))
 
 
 def _physical_routing_report(graph, recognition, board, trace):
@@ -1181,16 +1172,17 @@ def route_and_emit(
     fallback: str | None = None,
     target: str = "foundry",
     locked_pins: dict | None = None,
+    reserve_tracks: bool = False,
 ) -> tuple[bytes, dict]:
     """Select a fully connected layout and verify its serialized representation."""
-    if layout not in ("auto", "semantic", "topology", "constructive", "channels", "maze", "pcl", "blackbox", "blackbox-extreme"):
+    if layout not in LAYOUT_MODES:
         raise ValueError(f"Unknown layout: {layout!r}")
     if locked_pins is not None:
         from .tc_pin_map import validate_pins
         if target != "foundry":
             raise ValueError("Pin maps require a Foundry export")
         validate_pins(locked_pins, g)
-        topology_feedback = False  # Avoid unconstrained re-placement after the final lock.
+        topology_feedback = False  # The optional whole-board feedback pass may move port rows.
     if topology_feedback is None:
         topology_feedback = layout == "auto"
     if topology_feedback and layout not in {"auto", "topology"}:
@@ -1236,16 +1228,22 @@ def route_and_emit(
     successes = 0
     engine_trials = []
     budget = current_budget(config)
-    feedback_available = topology_feedback
+    if reserve_tracks and layout != "channels":
+        raise ValueError("Track reservation requires channels layout")
+    reserved = reserve_tracks or any(node["kind"] == DECODER_PIN for node in g.nodes)
+    feedback_available = topology_feedback and not reserved
     for engine_index, engine in enumerate(plan.engines):
         trial = {"recognition_seconds": elapsed}
         begin = time.perf_counter()
         try:
-            with budget.activate():
+            from .tc_pin_map import pin_planning
+            with budget.activate(), pin_planning(g, locked_pins) as interface:
                 blob, stats = _emit_strategy(
                     g, custom_id, description, verbose, engine, config, trial,
                     nets, recognition, _affinity_level, feedback_available,
-                    locked_pins=locked_pins, automatic=layout == "auto", allow_global_relayout=fallback == "adaptive",
+                    reserved=reserved and engine == "channels", interface=interface,
+                    locked_pins=locked_pins, automatic=layout == "auto",
+                    allow_global_relayout=fallback == "adaptive",
                 )
         except (AssertionError, RuntimeError, ValueError, PhaseTimeout) as error:
             failures = trial.get("rejected") or [{"candidate": engine, "error": str(error),
@@ -1313,8 +1311,6 @@ def route_and_emit(
         scopes.append("local_replacement")
     if trial.get("local_portfolio", {}).get("local_fallbacks"):
         scopes.append("local_replacement")
-    if trial.get("constructive", {}).get("fallback_components"):
-        scopes.append("local_replacement")
     report.update(selected_engine=engine, selected=stats["layout"], fallback_scopes=list(dict.fromkeys(scopes)),
                   final_route_mode=topology.get("final_route_mode"),
                   whole_circuit_fallback=bool({"engine_switch", "global_relayout"} & set(scopes)),
@@ -1357,7 +1353,7 @@ def route_and_emit(
 
 def _emit_strategy(g, custom_id, description, verbose, layout, config, requested,
                    nets, recognition, _affinity_level, topology_feedback, *, automatic,
-                   allow_global_relayout, locked_pins=None):
+                   allow_global_relayout, locked_pins=None, interface=None, reserved=False):
     from .tc_geometry import layout_footprint
     from .tc_validation import layout_components, physical_components
 
@@ -1378,7 +1374,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
 
     def center_candidate(parts, routes):
         return center(parts, routes, shapes=export_shapes(parts), target=target,
-                      preserve_phase=layout == "constructive" and target == "foundry")
+                      preserve_phase=reserved and target == "foundry")
 
     def evaluate(name, positions, wires, trace, duration, rotations=None):
         if not config.placement.allow_rotations and any((rotations or {}).values()):
@@ -1389,7 +1385,14 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         physical = {"components": physical_components(board["components"]), "wires": wires}
         # Include routing detours and full footprints before route scoring.
         box = bounds(physical["components"], wires, shapes=export_shapes(physical["components"]))
-        center_offset(physical["components"], box, target=target)
+        if interface:
+            (dx, dy), dl, dr = interface.frame(positions)
+            from .tc_workshop import LOW, HIGH
+            if min(box[0]+dx, box[1]+dy) < LOW or max(box[2]+dx, box[3]+dy) > HIGH:
+                raise AssertionError("Constrained layout exceeds Foundry canvas")
+            trace = dict(trace, pin_frame=((dx, dy), dl, dr))
+        else:
+            center_offset(physical["components"], box, target=target)
         geometry = validate_layout(g, physical, ignore_bodies=extreme)
         logical = layout_components(g, physical["components"])
         if logical != board["components"] and any(
@@ -1400,9 +1403,9 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         geometry = replace(geometry, footprints=[
             layout_footprint(c["kind"], c["pos"], c["rot"]) for c in logical
         ])
-        if layout == "constructive":
+        if reserved:
             from .tc_layout_invariants import validate_schematic
-            constraints = trace["constructive"]
+            constraints = trace["schematic"]
             validate_schematic(g, recognition, board["components"], geometry.footprints,
                                (constraints["input_gap"], constraints["output_gap"]))
         if layout == "topology" and trace.get("topology") is not None:
@@ -1491,130 +1494,6 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                                  "code": failure_code(error, "routing")})
             requested["placement_seconds"] = time.perf_counter() - begin
 
-        if layout == "constructive":
-            begin = time.perf_counter()
-            try:
-                from .tc_constructive import construct_layout
-                requested_beam = config.placement.constructive_beam_width
-                constructive = construct_layout(
-                    g, config, recognition=recognition,
-                    allow_recovery=config.hierarchy.local_fallback,
-                    beam_width=requested_beam if len(g.nodes) <= 64 else min(2, requested_beam),
-                    max_frontier_choices=config.placement.frontier_limit,
-                    max_candidates=config.placement.constructive_candidate_limit,
-                    max_expansions=(
-                        config.optimization.constructive_expansion_budget
-                        if len(g.nodes) <= 64
-                        else min(12000, config.optimization.constructive_expansion_budget)
-                    ),
-                )
-                trace = {"constructive": constructive.trace}
-                candidates.append(evaluate(
-                    "constructive-beam", constructive.positions, constructive.wires, trace,
-                    time.perf_counter()-begin, rotations=constructive.rotations,
-                ))
-                requested["constructive"] = {
-                    **constructive.trace,
-                    "decisions": constructive.decisions,
-                    "fallback_components": constructive.fallback_components,
-                    "cost": constructive.cost,
-                }
-            except (AssertionError, RuntimeError, ValueError) as error:
-                rejected.append({"candidate": "constructive-beam", "error": str(error),
-                                 "code": failure_code(error, "routing")})
-            requested["placement_seconds"] = time.perf_counter() - begin
-
-        if layout == "semantic":
-            begin = time.perf_counter()
-            seen = set()
-            for orientation in ("wide", "tall"):
-                for compact in (False, True):
-                    try:
-                        floorplan = plan_floorplan(g, recognition, config, orientation=orientation,
-                                                   compact=compact)
-                    except (AssertionError, RuntimeError) as error:
-                        rejected.append({
-                            "candidate": f"semantic-{orientation}"
-                                         + ("+packed" if compact else ""),
-                            "stage": "floorplan",
-                            "error": str(error),
-                        })
-                        continue
-                    # The compact flag also controls route spacing even when
-                    # its legalized slots happen to match the readable plan.
-                    signature = plan_key(floorplan), compact
-                    if signature in seen:
-                        continue
-                    seen.add(signature)
-                    suffix = "+packed" if compact else ""
-                    name = f"semantic-{orientation}{suffix}"
-                    routing_config = (
-                        replace(config, objective="compact")
-                        if compact else config
-                    )
-                    from .tc_layout_invariants import spacing_conflicts
-                    conflict = next(spacing_conflicts(g, recognition, floorplan.slots), None)
-                    if conflict:
-                        rejected.append({"candidate": name, "stage": "structure_preflight",
-                                         "error": str(conflict)})
-                        continue
-                    for attempt in range(config.layout.layout_feedback_iterations):
-                        trace = {"floorplan": floorplan}
-                        try:
-                            pos, wires = route_channels(g, config=routing_config, net_info=nets,
-                                                        floorplan=floorplan, feedback=attempt,
-                                                        trace=trace)
-                            candidate = evaluate(name, pos, wires, trace, time.perf_counter() - begin)
-                            candidates.append(candidate)
-                        except (AssertionError, RuntimeError) as error:
-                            action, floorplan = recover(name, attempt, error, floorplan)
-                            if action == "next_plan":
-                                break
-                            continue
-                        # The base channel result is already complete. Optional
-                        # refinement is a separate transaction and must never
-                        # turn a successful floorplan into a routing failure.
-                        try:
-                            refined = refine_channel_wires(g, pos, wires, nets, routing_config)
-                            if refined != wires:
-                                candidates.append(evaluate(
-                                    name+"+refine", pos, refined, trace,
-                                    time.perf_counter()-begin,
-                                ))
-                        except (AssertionError, RuntimeError, ValueError, KeyError) as error:
-                            rejected.append({
-                                "candidate": name+"+refine", "stage": "refinement",
-                                "attempt": attempt, "action": "retain_candidate",
-                                "code": failure_code(error, "refinement"),
-                                "error": str(error),
-                            })
-                        break
-                    # Use the semantic structure floorplan as the input to the
-                    # detailed router. This is a Semantic placement/route
-                    # candidate, not a switch to another layout backend.
-                    if 12 <= len(g.nodes) <= 64 or (
-                            compact and len(g.nodes) > 64 and config.effort != "fast"):
-                        positions = {node: (column*8, row*8)
-                                     for node, (column, row) in floorplan.slots.items()}
-                        for pad in (5, 8):
-                            begin_maze = time.perf_counter()
-                            try:
-                                router = MazeRouter(g, positions, pad=pad, config=config, nets=nets)
-                                ok, failures = router.route_all(config.routing.ripup_iterations)
-                                if ok:
-                                    trace_maze = dict(trace)
-                                    trace_maze["maze_pad"] = pad
-                                    candidates.append(evaluate(
-                                        name+"+maze", positions, router.export_wires(), trace_maze,
-                                        time.perf_counter()-begin_maze))
-                                    break
-                                rejected.append({"candidate": name+"+maze", "pad": pad,
-                                                 "error": f"{failures} unresolved nets"})
-                            except (AssertionError, RuntimeError) as error:
-                                rejected.append({"candidate": name+"+maze", "pad": pad,
-                                                 "error": str(error)})
-            requested["placement_seconds"] = time.perf_counter() - begin
-
         if layout in {"blackbox", "blackbox-extreme"}:
             from .tc_blackbox import pack_and_route
             begin = time.perf_counter()
@@ -1665,6 +1544,14 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                                  "code": failure_code(error, "routing"), "points": getattr(error, "points", ())})
         if layout == "channels":
             begin = time.perf_counter()
+            if reserved:
+                from .tc_channels import route_reserved
+                result = route_reserved(g, config, recognition=recognition)
+                candidates.append(evaluate(
+                    "channels-reserved", result.positions, result.wires,
+                    {"schematic": result.trace}, time.perf_counter()-begin,
+                ))
+                return
             from .tc_channels import column_slots, compact_columns
             from .tc_layout_invariants import spacing_conflicts
             from .tc_strategy import structured_columns
@@ -1856,7 +1743,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                         candidates.append(evaluate(f"{choice.name}+refine", choice.positions, refined,
                                                    trace, time.perf_counter() - begin))
                 except (AssertionError, RuntimeError) as error:
-                    rejected.append({"candidate": f"{choice.name}+refine", "error": str(error)})
+                    rejected.append({"candidate": f"{choice.name}+refine", "error": str(error),
+                                     "stage": "refinement", "action": "retain_candidate"})
             requested["placement_seconds"] = placement_time
             if automatic and candidates and config.effort != "fast" and config.hierarchy.local_fallback:
                 from .tc_region_physical import refine_units
@@ -1871,7 +1759,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         # All previously evaluated boards remain eligible for strict readback.
         rejected.append({"candidate": layout, "stage": "search", "error": str(error),
                          "code": "budget", "action": "verify_existing" if candidates else "end_search"})
-    if (automatic and candidates and config.hierarchy.local_fallback
+    if (automatic and not reserved and candidates and config.hierarchy.local_fallback
             and config.effort != "fast"):
         from .tc_local_portfolio import apply_local_portfolio
 
@@ -1938,11 +1826,11 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             metrics["semantic"] = measure_semantic(recognition, logical_board, geometry)
             metrics["mandatory_invariant_failures"] = metrics["semantic"]["mandatory_invariant_failures"]
             metrics["semantic_score"] = semantic_cost(metrics["semantic"])
-        if layout == "constructive":
+        if reserved:
             from .tc_layout_metrics import evaluate_schematic
             from .tc_routing_skeleton import measure_logical_bus_tracks
-            measure_logical_bus_tracks(chosen.trace["constructive"]["tracks"], geometry)
-            metrics["schematic"] = evaluate_schematic(logical_board, recognition, chosen.trace["constructive"])
+            measure_logical_bus_tracks(chosen.trace["schematic"]["tracks"], geometry)
+            metrics["schematic"] = evaluate_schematic(logical_board, recognition, chosen.trace["schematic"])
         if metrics.get("mandatory_invariant_failures"):
             raise ValueError("Readback violates mandatory structure geometry")
         if not config.placement.allow_rotations and any(c["rot"] for c in parsed["components"]):
@@ -1962,13 +1850,17 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 pin_points.update(shape.outputs)
             wires = (chosen.circuit["wires"] if chosen.trace.get("shortcuts")
                      else cleanup_wires(chosen.circuit["wires"], pin_points))
-            tc_comps, wires, workshop = center_candidate(tc_comps, wires)
-            if locked_pins is not None:
-                from .tc_pin_map import lock_slots, verify_slots
-                tc_comps, wires, workshop = lock_slots(
-                    g, locked_pins, tc_comps, wires, workshop, config, nets, chosen.trace.get("pcl"))
+            if interface:
+                offset, dl, dr = chosen.trace["pin_frame"]
+                tc_comps, wires, workshop = center(tc_comps, wires, offset=offset)
+                workshop["pin_planning"] = "before_routing"
+                if dl or dr:
+                    workshop["pin_expansion"] = {"left": dl, "right": dr}
+            else:
+                tc_comps, wires, workshop = center_candidate(tc_comps, wires)
             blob = serialize_circuit_v16(hdr, tc_comps, wires)
             if locked_pins is not None:
+                from .tc_pin_map import verify_slots
                 verify_slots(blob, locked_pins, workshop)
             parsed = decode_ram(parse_circuit_bytes(blob, legacy_fallback=False))
             geometry = validate_layout(g, parsed, ignore_bodies=extreme)
@@ -1978,9 +1870,9 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             geometry = replace(geometry, footprints=[
                 layout_footprint(c["kind"], c["pos"], c["rot"]) for c in logical
             ])
-            if layout == "constructive":
+            if reserved:
                 from .tc_layout_invariants import validate_schematic
-                constraints = chosen.trace["constructive"]
+                constraints = chosen.trace["schematic"]
                 validate_schematic(g, recognition, logical, geometry.footprints,
                                    (constraints["input_gap"], constraints["output_gap"]))
             if layout in {"blackbox", "blackbox-extreme"}:
@@ -1999,12 +1891,6 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             break
     else:
         raise RoutingFailure(f"No legal complete layout for {g.name}: {rejected}")
-    if "constructive" in requested:
-        requested["constructive"].update(chosen.trace["constructive"])
-        dx, dy = workshop["offset"]
-        for decision in requested["constructive"]["decisions"]:
-            x, y = decision["selected_position"]
-            decision["selected_position"] = x+dx, y+dy
     if topology_feedback:
         baseline_layout = chosen.name
         feedback_started = time.perf_counter()
@@ -2016,7 +1902,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             feedback = {"selected": "stable", "status": "not_triggered",
                         "reason": "fast_auto_no_extra_routing", "candidate_accepted": False,
                         "board_trials": 0, "astar_expansions": 0, "stages": []}
-        elif layout in {"topology", "semantic", "channels"}:
+        elif layout in {"topology", "channels"}:
             from .tc_adaptive_topology import select_adaptive_board
 
             baseline_cost = verified_export[4]["score"]
@@ -2051,7 +1937,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                         candidate.trace["base_plan"] = {
                             key: deepcopy(base_trace[key])
                             for key in ("channels", "floorplan", "regional",
-                                        "topology", "constructive")
+                                        "topology", "schematic")
                             if key in base_trace
                         }
                         # Top-level routing geometry now describes the accepted

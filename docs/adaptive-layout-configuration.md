@@ -37,9 +37,6 @@ New files use `schema_version: 2` and five nested domains:
   "placement": {
     "local_search_radius": 22,
     "candidate_limit": 32,
-    "frontier_limit": 3,
-    "constructive_beam_width": 4,
-    "constructive_candidate_limit": 32,
     "allow_rotations": true,
     "pin_alignment": true,
     "skeleton_attachment": true,
@@ -64,7 +61,6 @@ New files use `schema_version: 2` and five nested domains:
     "layout_feedback_iterations": 3,
     "local_refinement_iterations": 3,
     "crossing_sweeps": 6,
-    "constructive_expansion_budget": 20000,
     "topology_expansion_budget": 12000,
     "routing_search_budget": 24000,
     "routing_ripup_iterations": 4,
@@ -127,7 +123,7 @@ Supported intent flags:
 --effort fast|normal|thorough
 ```
 
-These flags work in normal compilation, `pipeline`, and
+These flags work in normal compilation and
 `compact-topology`. `--layout-style` and `--layout-seed` remain supported.
 
 `--layout-debug` writes `layout_debug/effective_config.json`; standalone

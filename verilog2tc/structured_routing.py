@@ -49,7 +49,12 @@ def _peak_memory():
 def load_context(directory, graph):
     from .tc_provenance import ChunkLowering, ChunkStep, MuxLowering, MuxStep
     from .tc_wide import PortBundle
-    trace = json.loads((directory / "constructive_trace.json").read_text(encoding="utf-8"))
+    path = directory / "schematic_trace.json"
+    if not path.exists():
+        path = directory / "constructive_trace.json"  # Older debug directories.
+    if not path.is_file():
+        raise ValueError("Missing track metadata. Compile with -l channels --reserve-tracks --debug")
+    trace = json.loads(path.read_text(encoding="utf-8"))
     structure = json.loads((directory / "structure_graph.json").read_text(encoding="utf-8"))
     for node, record in zip(graph.nodes, structure["nodes"], strict=True):
         for key in ("kind","bits","out_bits","inputs","label"):
@@ -268,8 +273,9 @@ def run(base, output, *, rtl=(), top=None, cycles=200, config=None, ablation=Tru
     if debug.resolve() != metadata_dir.resolve():
         # The netlist and component placement are fixed, so this metadata
         # also describes the rerouted board and can be consumed by compact.
-        for filename in ("constructive_trace.json", "structure_graph.json"):
-            shutil.copyfile(metadata_dir/filename, debug/filename)
+        for filename in ("schematic_trace.json", "constructive_trace.json", "structure_graph.json"):
+            if (metadata_dir/filename).is_file():
+                shutil.copyfile(metadata_dir/filename, debug/filename)
     for name,step in stages:
         folder = output/name if ablation else output
         if ablation:

@@ -1,4 +1,4 @@
-"""Compare semantic and topology on deterministic local circuit topologies."""
+"""Compare channels and topology on deterministic local circuit topologies."""
 
 import json
 import sys
@@ -119,11 +119,11 @@ def main():
             )
 
         results[name] = compare_layouts(
-            graph, config, layouts=("semantic", "topology"), observer=export,
+            graph, config, layouts=("channels", "topology"), observer=export,
         )
         topology = results[name]["topology"]
         print(
-            f"{name}: semantic={results[name]['semantic']['area']} "
+            f"{name}: channels={results[name]['channels']['area']} "
             f"topology={topology['area']} fallback={topology['fallback']} "
             f"selected={topology['selected']}"
         )

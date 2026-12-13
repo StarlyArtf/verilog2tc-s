@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 
+LAYOUT_MODES = ("auto", "channels", "pcl", "topology", "maze", "blackbox", "blackbox-extreme")
+HIERARCHY_MODES = ("auto", "channels", "topology")
+
+
 @dataclass(frozen=True)
 class GeometryOptions:
     """Preferred geometry. Physical legality remains authoritative."""
@@ -25,13 +29,10 @@ class GeometryOptions:
 
 @dataclass(frozen=True)
 class PlacementOptions:
-    """Candidate generation, local movement and constructive search."""
+    """Candidate generation, local movement and pin search."""
 
     local_search_radius: int = 22
     candidate_limit: int = 32
-    frontier_limit: int = 3
-    constructive_beam_width: int = 4
-    constructive_candidate_limit: int = 32
     allow_rotations: bool = True
     pin_alignment: bool = True
     skeleton_attachment: bool = True
@@ -109,7 +110,6 @@ class OptimizationOptions:
     layout_feedback_iterations: int = 3
     local_refinement_iterations: int = 3
     crossing_sweeps: int = 6
-    constructive_expansion_budget: int = 20000
     topology_expansion_budget: int = 12000
     routing_search_budget: int = 24000
     routing_ripup_iterations: int = 4
@@ -180,9 +180,6 @@ class LayoutConfig:
         _validate_ints(self.placement, {
             "local_search_radius": (2, 512),
             "candidate_limit": (1, 512),
-            "frontier_limit": (1, 64),
-            "constructive_beam_width": (1, 64),
-            "constructive_candidate_limit": (1, 512),
         })
         if not isinstance(self.topology.consumer_similarity_threshold, (int, float)):
             raise ValueError("consumer_similarity_threshold must be numeric")
@@ -208,7 +205,6 @@ class LayoutConfig:
             "layout_feedback_iterations": (1, 32),
             "local_refinement_iterations": (0, 64),
             "crossing_sweeps": (0, 64),
-            "constructive_expansion_budget": (1, 1_000_000),
             "topology_expansion_budget": (1, 1_000_000),
             "routing_search_budget": (1, 1_000_000),
             "routing_ripup_iterations": (0, 64),
@@ -256,7 +252,7 @@ class LayoutConfig:
 
     @property
     def layout(self) -> LayoutOptions:
-        """Deprecated bridge for the existing semantic/channel pipeline."""
+        """Deprecated bridge for the shared placement and routing settings."""
         style = "hierarchical" if self.organization == "hierarchical" else self.objective
         if style == "balanced":
             style = "readable"
@@ -278,7 +274,7 @@ class LayoutConfig:
     def from_file(cls, path: str) -> "LayoutConfig":
         from .tc_config_resolver import ConfigResolver
 
-        return ConfigResolver.resolve(mode="semantic", json_path=path).config
+        return ConfigResolver.resolve(mode="auto", json_path=path).config
 
     def override(self, *, style: str | None = None, seed: int | None = None) -> "LayoutConfig":
         changes = {}

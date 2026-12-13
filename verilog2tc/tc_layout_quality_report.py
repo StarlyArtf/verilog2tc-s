@@ -57,7 +57,7 @@ def _crossing_hotspots(board, bucket=25):
 def build_quality_issues(graph, report, *, spacing_observations=None) -> list[dict]:
     variants = report.get("variants", {})
     primary_name = next((
-        name for name in ("topology_2d", "topology_local", "topology", "semantic")
+        name for name in ("topology_2d", "topology_local", "topology", "channels")
         if name in variants and variants[name].get("_board") is not None
         and not variants[name].get("unavailable")
     ), None)

@@ -43,7 +43,7 @@ class QualityPreviewTests(unittest.TestCase):
     def test_contact_sheet_uses_one_common_grid_scale(self):
         graph, board = chain_board()
         svg = render_contact_sheet([
-            {"label": "semantic", "graph": graph, "board": board},
+            {"label": "channels", "graph": graph, "board": board},
             {"label": "topology", "graph": graph, "board": board},
         ], title="comparison")
 

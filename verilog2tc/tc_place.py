@@ -62,8 +62,10 @@ def place_compact_grid(
     left_x = (left_x // 8) * 8
     y_in_start = -((max(1, len(in_nodes)) - 1) * 8) // 2
     y_in_start = (y_in_start // 8) * 8
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(g)
     for idx, nid in enumerate(in_nodes):
-        positions[nid] = (left_x, y_in_start + idx * 8)
+        positions[nid] = (left_x, interface.rows[nid] if interface else y_in_start + idx * 8)
 
     if n_mid > 0:
         mid_nodes.sort(key=lambda nid: (lvl[nid], nid))
@@ -95,7 +97,7 @@ def place_compact_grid(
     y_out_start = -((max(1, len(out_nodes)) - 1) * 8) // 2
     y_out_start = (y_out_start // 8) * 8
     for idx, nid in enumerate(out_nodes):
-        positions[nid] = (right_x, y_out_start + idx * 8)
+        positions[nid] = (right_x, interface.rows[nid] if interface else y_out_start + idx * 8)
 
     return positions
 

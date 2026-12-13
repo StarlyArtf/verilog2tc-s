@@ -9,7 +9,7 @@ import re
 from .tc_binary import parse_circuit_bytes
 from .tc_hierarchical_layout import Chip, Instance, Port, external_offset, render_module
 from .tc_ir import TCNetlist
-from .tc_layout_config import LayoutConfig
+from .tc_layout_config import HIERARCHY_MODES, LayoutConfig
 from .tech_map import YosysToTCMapper
 
 
@@ -51,7 +51,7 @@ def _display_name(key, module):
     return f"{base}-{hashlib.sha256(key.encode()).hexdigest()[:10]}"
 
 
-def _module_ir(key, data, children):
+def _module_ir(key, data, children, opt_level=2):
     ports = dict(data.get("ports", {}))
     child_names = {name for name, _, _ in children}
     module = {**data, "ports": ports,
@@ -82,7 +82,7 @@ def _module_ir(key, data, children):
             ports[proxy] = {"direction": "input" if port.direction == "output" else "output", "bits": bits}
             proxies[port.name] = proxy
         instances.append((child, Instance(name, child.chip, proxies, _identity(key, name))))
-    mapper = YosysToTCMapper(key, module)
+    mapper = YosysToTCMapper(key, module, opt_level=opt_level)
     mapper.clock_bits.update(inherited_clock)
     graph = mapper.map_module()
     if mapper.clock_bits and not mapper.clock_port_names:
@@ -183,13 +183,13 @@ def expand_hierarchy(root: Module) -> TCNetlist:
 
 def export_hierarchy(design: dict, top: str, output: Path, name: str,
                      config: LayoutConfig | None = None, *, top_kind: str = "foundry",
-                     layout_mode: str = "semantic") -> Export:
+                     layout_mode: str = "auto", opt_level: int = 2) -> Export:
     """Export one definition per elaborated variant and a board or placeable root."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         raise ValueError("Hierarchy name must use letters, digits, underscores or hyphens")
     if top_kind not in ("architecture", "foundry"):
         raise ValueError(f"Unknown hierarchy top kind: {top_kind}")
-    if layout_mode not in ("semantic", "constructive", "auto"):
+    if layout_mode not in HIERARCHY_MODES:
         raise ValueError(f"Unknown hierarchy layout mode: {layout_mode}")
     config = config or LayoutConfig()
     modules = design["modules"]
@@ -209,7 +209,7 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
             definition = modules.get(kind)
             if definition and not int(str(definition.get("attributes", {}).get("blackbox", "0")), 2):
                 children.append((inst,cell,build(kind)))
-        logical, clocks, instances = _module_ir(key, data, children)
+        logical, clocks, instances = _module_ir(key, data, children, opt_level)
         architecture = key == top and top_kind == "architecture"
         custom_id = 0 if architecture else _identity(name,key)
         try:
@@ -219,6 +219,7 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
             )
         except (AssertionError, RuntimeError, ValueError) as error:
             raise type(error)(f"{key}: {error}") from error
+        layout["optimizer"] = logical.optimizer_report
         public = () if architecture else _public_ports(blob, logical, instances)
         built[key] = Module(key, _display_name(key,data), logical, clocks,
                             Chip(custom_id,public), instances,blob,layout)

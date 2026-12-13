@@ -166,7 +166,7 @@ class WideVectorMappingTests(unittest.TestCase):
         graph, _ = map_yosys_to_tc(design, top)
         debug = {}
         blob, _ = route_and_emit(
-            graph, layout="semantic", verbose=False, debug=debug,
+            graph, layout="channels", verbose=False, debug=debug,
         )
         self.assertTrue(any(
             structure.kind == "mux_tree" and len(structure.nodes) == 15
@@ -197,7 +197,7 @@ class WideVectorMappingTests(unittest.TestCase):
 
     def test_non_power_of_two_and_padded_dynamic_word_selects(self):
         cases = [
-            ("wide_dynamic_bits", 1, 4, 16, 4),
+            ("wide_dynamic_bits", 1, 4, 16, 0),
             ("wide_dynamic_words64", 64, 3, 8, 3),
             ("wide_dynamic_width24", 24, 3, 5, 3),
             ("wide_dynamic_three", 8, 2, 3, 2),
@@ -440,7 +440,11 @@ class WideVectorMappingTests(unittest.TestCase):
             max(node["out_bits"] for node in graph.nodes), 64,
         )
         self.assertEqual(graph.wide_report["dynamic_window_select_count"], 1)
-        self.assertEqual(graph.wide_report["mux_tree_depth"], 7)
+        self.assertEqual(graph.wide_report["mux_tree_depth"], 1)
+        baseline, _ = map_yosys_to_tc(design, top, opt_level=0)
+        self.assertEqual(baseline.wide_report["mux_tree_depth"], 7)
+        self.assertLess(len(graph.nodes), len(baseline.nodes))
+        self.assertEqual(graph.optimizer_report["rewrites"]["word_window"], 1)
         low = 0x0123456789ABCDEF
         high = 0xFEDCBA9876543210
         combined = high << 64 | low

@@ -151,12 +151,12 @@ def _variant(
             "whole_circuit_fallback": None,
             "independent": None,
         }
-        if requested == "semantic"
+        if requested == "channels"
         else _status(stats, topology_trace)
     )
     retention = (
         _skeleton_retention(graph, recognition, board, topology_trace)
-        if requested != "semantic" and recognition is not None
+        if requested != "channels" and recognition is not None
         else {"overall_status": "not_applicable"}
     )
     return {
@@ -186,12 +186,12 @@ def observe_layouts(
     stage_builder=None,
     observer=None,
 ):
-    """Compile and observe semantic, topology, topology-local, and topology-2D."""
+    """Compile and observe channels, topology, topology-local, and topology-2D."""
     compiler = compiler or _compile
     stage_builder = stage_builder or _build_stage
     variants = {}
     compiled = {}
-    for layout in ("semantic", "topology"):
+    for layout in ("channels", "topology"):
         debug = {}
         began = time.perf_counter()
         try:
@@ -237,7 +237,7 @@ def observe_layouts(
         return {
             "variants": variants,
             "summary": {
-                "variant_order": ["semantic", "topology", "topology_local", "topology_2d"],
+                "variant_order": ["channels", "topology", "topology_local", "topology_2d"],
                 "independent_topology": False,
                 "whole_circuit_fallback": None,
             },
@@ -308,7 +308,7 @@ def observe_layouts(
     return {
         "variants": variants,
         "summary": {
-            "variant_order": ["semantic", "topology", "topology_local", "topology_2d"],
+            "variant_order": ["channels", "topology", "topology_local", "topology_2d"],
             "independent_topology": variants["topology"]["independent"],
             "whole_circuit_fallback": variants["topology"]["whole_circuit_fallback"],
         },

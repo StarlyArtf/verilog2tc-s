@@ -96,6 +96,9 @@ def _pack(graph, recognition, config, gap, consumer_order=False):
     blocks = list(_blocks(graph, recognition, config, gap, consumer_order))
     inputs, outputs = (port_order(graph.nodes, kind) for kind in ("cc_input", "cc_output"))
     port_height = 8*(max(len(inputs), len(outputs))-1)+5
+    from .tc_pin_map import pin_plan
+    if interface := pin_plan(graph):
+        port_height = max(port_height, max(interface.rows.values())-min(interface.rows.values())+5)
     minimum = max(port_height, max((h for _, h, _ in blocks), default=1))
     side = CANVASES[config.canvas_target][1]
     ideal = sqrt(sum((w+gap[0])*(h+gap[1]) for w, h, _ in blocks))
@@ -120,6 +123,8 @@ def _pack(graph, recognition, config, gap, consumer_order=False):
         if best is None or key < best[0]:
             best = key, pos, width, height, columns
     _, pos, width, height, columns = best
+    if interface:
+        pos.update({n: (pos[n][0], height//2+y) for n, y in interface.rows.items()})
     for x, stack in columns.items():
         last, h, _ = stack[-1]
         slack = height-last-h
@@ -152,6 +157,9 @@ def _pack_pins(graph, recognition, config, pitch, consumer_order):
     blocks = list(_blocks(graph, recognition, config, (0, 0), consumer_order))
     inputs, outputs = (port_order(graph.nodes, kind) for kind in ("cc_input", "cc_output"))
     port_height = 8*(max(len(inputs), len(outputs))-1)+5
+    from .tc_pin_map import pin_plan
+    if interface := pin_plan(graph):
+        port_height = max(port_height, max(interface.rows.values())-min(interface.rows.values())+5)
     limit = max(port_height, max((h for _, h, _ in blocks), default=1),
                 round(sqrt(len(blocks)*pitch[0]*pitch[1])))
     x = y = width = height = 0
@@ -220,9 +228,17 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
         pitches = []
     trials = [(p, True, True) for p in pitches]
     trials.extend((gap, order, False) for gap, order in schedule)
+    from .tc_pin_map import pin_plan
+    interface = pin_plan(graph)
+    if interface and len(graph.nodes) > 128:
+        # Sparse external rows and large cut demand need wider internal lanes.
+        spread = min(22, max(6, int(sqrt(len(graph.nodes))*0.9)))
+        trials.insert(0, ((spread, spread), True, False))
     for gap, consumer_order, pins_only in trials:
         pack = _pack_pins if pins_only else _pack
         pos, width, height = pack(graph, recognition, config, gap, consumer_order)
+        if interface:
+            interface.place(pos, margin=max(6, gap[0]+4))
         router = MazeRouter(graph, pos, pad=0, config=config, nets=nets, ignore_bodies=extreme)
         for node in graph.nodes:
             shape = router.footprints[node["id"]]
@@ -244,7 +260,10 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
         if not failed or all(len(nets[n].sinks) == 1 for n in failed):
             # Exhaust wire-only recovery before opening any component gaps.
             rounds = config.routing.ripup_iterations
-            if dense:
+            if interface and gap[0] >= 10:
+                # The sparse trial uses the normal per-connection search limit.
+                router.expansion_limit = None
+            elif dense:
                 router.expansion_limit = config.routing.search_budget * max(1, len(live)//48)
                 rounds = min(rounds, 2)
             elif consumer_order and (not extreme or pins_only):

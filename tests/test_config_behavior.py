@@ -2,7 +2,6 @@ import unittest
 from dataclasses import replace
 
 from verilog2tc.tc_config_resolver import ConfigResolver
-from verilog2tc.tc_constructive import construct_layout
 from verilog2tc.tc_ir import TCNetlist
 from verilog2tc.tc_layout_config import LayoutConfig
 from verilog2tc.tc_layout_metrics import placement_cost
@@ -33,17 +32,6 @@ class ConfigBehaviorTests(unittest.TestCase):
             "channel_utilization": 0.2,
             "module_bounds": {},
         }
-
-    def test_constructive_effort_controls_beam_and_expansion_budget(self):
-        resolved = ConfigResolver.resolve(
-            mode="constructive", cli_overrides={"effort": "thorough"}
-        )
-        result = construct_layout(chain_graph(), resolved.config)
-
-        self.assertEqual(result.trace["beam_width"], 6)
-        self.assertEqual(result.trace["expansion_limit"], 40000)
-        self.assertEqual(result.trace["frontier_choice_limit"], 4)
-        self.assertEqual(result.trace["candidate_limit"], 48)
 
     def test_topology_flat_limit_switches_large_leaf_to_structured_fallback(self):
         config = LayoutConfig()
@@ -94,7 +82,7 @@ class ConfigBehaviorTests(unittest.TestCase):
         self.assertLess(readable_delta, balanced_delta)
         self.assertLess(balanced_delta, compact_delta)
 
-    def test_topology_only_options_do_not_change_semantic_output(self):
+    def test_topology_only_options_do_not_change_channels_output(self):
         base = LayoutConfig()
         changed = replace(
             base,
@@ -106,10 +94,10 @@ class ConfigBehaviorTests(unittest.TestCase):
             ),
         )
         first, _ = route_and_emit(
-            chain_graph(), layout="semantic", config=base, verbose=False,
+            chain_graph(), layout="channels", config=base, verbose=False,
         )
         second, _ = route_and_emit(
-            chain_graph(), layout="semantic", config=changed, verbose=False,
+            chain_graph(), layout="channels", config=changed, verbose=False,
         )
 
         self.assertEqual(first, second)

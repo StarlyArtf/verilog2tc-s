@@ -75,13 +75,13 @@ class LayoutQualityReportTests(unittest.TestCase):
         }
         report = {
             "variants": {
-                "semantic": {**base, "requested_layout": "semantic"},
+                "channels": {**base, "requested_layout": "channels"},
                 "topology": base,
                 "topology_local": {**base, "requested_layout": "topology_local"},
                 "topology_2d": {**base, "requested_layout": "topology_2d"},
             },
             "summary": {"variant_order": [
-                "semantic", "topology", "topology_local", "topology_2d",
+                "channels", "topology", "topology_local", "topology_2d",
             ]},
             "issues": [],
         }

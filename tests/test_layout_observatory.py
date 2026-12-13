@@ -54,7 +54,7 @@ class LayoutObservatoryTests(unittest.TestCase):
                 "skeleton_events": [],
             }} if layout == "topology" else {}
             debug["topology"] = debug["trace"].get("topology", {})
-            selected = "topology-adaptive" if layout == "topology" else "semantic-wide"
+            selected = "topology-adaptive" if layout == "topology" else "channels-wide"
             return b"", {
                 "layout": selected, "width": 25, "height": 5, "area": 125,
             }, debug
@@ -74,10 +74,10 @@ class LayoutObservatoryTests(unittest.TestCase):
             stage_builder=lambda *args: FakeStage(board),
         )
 
-        self.assertEqual(compile_calls, ["semantic", "topology"])
+        self.assertEqual(compile_calls, ["channels", "topology"])
         self.assertEqual(post_calls, [True])
         self.assertEqual(set(observed["variants"]), {
-            "semantic", "topology", "topology_local", "topology_2d",
+            "channels", "topology", "topology_local", "topology_2d",
         })
         self.assertTrue(observed["variants"]["topology"]["independent"])
         self.assertEqual(
@@ -98,7 +98,7 @@ class LayoutObservatoryTests(unittest.TestCase):
             debug["trace"] = {}
             debug["topology"] = {}
             debug["metrics"] = {}
-            selected = "constructive-beam" if layout == "topology" else "semantic-wide"
+            selected = "pcl-0" if layout == "topology" else "channels-wide"
             return b"", {"layout": selected, "width": 25, "height": 5, "area": 125}, debug
 
         def post_fail(*args):
@@ -129,7 +129,7 @@ class LayoutObservatoryTests(unittest.TestCase):
             }} if layout == "topology" else {}
             debug["topology"] = debug["trace"].get("topology", {})
             debug["metrics"] = {}
-            selected = "topology-adaptive" if layout == "topology" else "semantic-wide"
+            selected = "topology-adaptive" if layout == "topology" else "channels-wide"
             return b"", {"layout": selected, "width": 25, "height": 5, "area": 125}, debug
 
         def post_fake(graph_arg, recognition_arg, stage, config):
@@ -163,7 +163,7 @@ class LayoutObservatoryTests(unittest.TestCase):
         observed = observe_layouts(graph, LayoutConfig(), compiler=compiler_fail)
 
         self.assertEqual(set(observed["variants"]), {
-            "semantic", "topology", "topology_local", "topology_2d",
+            "channels", "topology", "topology_local", "topology_2d",
         })
         for variant in observed["variants"].values():
             self.assertIn("no legal complete layout", variant["unavailable"])

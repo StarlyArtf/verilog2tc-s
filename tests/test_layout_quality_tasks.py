@@ -35,7 +35,7 @@ class LayoutQualityTaskTests(unittest.TestCase):
             "routing_failed",
         )
         self.assertEqual(
-            classify_task_failure("semantic", "GeometryError: collision"),
+            classify_task_failure("channels", "GeometryError: collision"),
             "validation_failed",
         )
         self.assertEqual(
