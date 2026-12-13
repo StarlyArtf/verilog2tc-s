@@ -1,0 +1,352 @@
+"""
+CLI entry point for `verilog2tc`:
+  verilog2tc input.v [more.v ...] [-t TopModule] -o out_dir/circuit.data [--verify] [--cycles 200]
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from collections import Counter
+
+from .equivalence import verify_against_iverilog
+from .tc_config_resolver import ConfigResolver, ResolvedConfig
+from .tc_layout_config import LayoutConfig
+from .tc_layout_debug import write_debug
+from .tc_hierarchical import export_hierarchy
+from .tc_route import route_and_emit
+from .tc_primitives import DECODER_PIN
+from .tech_map import map_yosys_to_tc
+from .yosys_frontend import run_yosys_to_json
+
+
+def compile_verilog_to_tc(
+    verilog_files: list[str],
+    output_path: str,
+    top_module: str | None = None,
+    description: str = "",
+    custom_id: int | None = None,
+    verify: bool = False,
+    cycles: int = 200,
+    verbose: bool = True,
+    layout: str = "auto",
+    layout_config: LayoutConfig | None = None,
+    layout_debug: bool = False,
+    routing_debug: bool = False,
+    export_svg: bool = False,
+    debug_dir: str | None = None,
+    config_metadata: ResolvedConfig | None = None,
+    topology_feedback: bool | None = None,
+    fallback: str | None = None,
+    target: str = "foundry",
+) -> dict:
+    if verbose:
+        print(f"[1/4] Yosys word-level elaboration: {', '.join(verilog_files)}")
+    yosys_json, top = run_yosys_to_json(verilog_files, top_module=top_module, verbose=verbose)
+
+    if verbose:
+        print(f"[2/4] Tech-mapping module '{top}' -> native TC primitives...")
+    tc_ir, clock_ports = map_yosys_to_tc(yosys_json, top)
+    kind_counts = Counter(n["kind"] for n in tc_ir.nodes if n["kind"] != DECODER_PIN)
+    if verbose:
+        summary = ", ".join(f"{k}:{v}" for k, v in sorted(kind_counts.items()))
+        print(f"      TC-IR: {sum(kind_counts.values())} components ({summary})")
+        if clock_ports:
+            print(f"      Implicit global clock stripped: {sorted(clock_ports)}")
+
+    out_file = output_path
+    if os.path.isdir(out_file) or not out_file.endswith(".data"):
+        out_file = os.path.join(out_file, "circuit.data")
+    output = Path(out_file)
+    diagnostics = None
+    debug = None
+    if layout_debug or routing_debug or export_svg:
+        diagnostics = Path(debug_dir) if debug_dir else output.parent / "layout_debug"
+        debug = {}
+        debug["layout_mode"] = layout
+        if config_metadata is not None:
+            debug["config_metadata"] = config_metadata
+        debug["wide_report"] = tc_ir.wide_report
+        diagnostics.mkdir(parents=True, exist_ok=True)
+        (diagnostics / "yosys.json").write_text(
+            json.dumps(yosys_json, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    temporary = None
+    try:
+        if verbose:
+            print(f"[3/4] {target} flat placement + {layout} routing + TC v16 validation...")
+        blob, stats = route_and_emit(
+            tc_ir, custom_id=custom_id,
+            description=description or f"Compiled from Verilog module {top} by verilog2tc",
+            verbose=verbose, layout=layout, config=layout_config, debug=debug,
+            topology_feedback=topology_feedback, fallback=fallback, target=target,
+        )
+        stats["hierarchy"] = "flat"
+        if target == "architecture" or "sram" in kind_counts or "sram_bank" in kind_counts:
+            from .tc_binary import parse_circuit_bytes
+            actual = parse_circuit_bytes(blob, legacy_fallback=False)
+            kind_counts = Counter(c["kind"] for c in actual["components"])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=output.parent, suffix=".data.tmp", delete=False) as file:
+            temporary = Path(file.name)
+            file.write(blob)
+        if verify:
+            if verbose:
+                print(f"[4/4] Equivalence verification ({cycles} cycles)...")
+            routed = None
+            if target == "architecture":
+                from .tc_architecture import read_architecture
+                board = parse_circuit_bytes(temporary.read_bytes(), legacy_fallback=False)
+                routed, _ = read_architecture(tc_ir, board, ignore_bodies=layout == "blackbox-extreme")
+            elif layout == "blackbox-extreme":
+                from .equivalence import reconstruct_netlist_from_circuit_data
+                routed = reconstruct_netlist_from_circuit_data(str(temporary), ignore_bodies=True)
+            stats["verification"] = verify_against_iverilog(
+                verilog_files=verilog_files, top_module=top, tc_ir=tc_ir,
+                circuit_path=str(temporary), clock_ports=clock_ports, cycles=cycles, routed_netlist=routed,
+            )
+            if verbose:
+                print(f"      VERIFIED across {stats['verification']['cycles_verified']} cycles.")
+        if diagnostics is not None:
+            write_debug(diagnostics, debug, tc_ir, layout=layout_debug,
+                        routing=routing_debug, svg=export_svg)
+        temporary.replace(output)
+    except (ValueError, AssertionError, RuntimeError, OSError) as error:
+        if diagnostics is not None:
+            write_debug(diagnostics, debug, tc_ir, layout=layout_debug,
+                        routing=routing_debug, svg=export_svg, error=str(error))
+        raise
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    stats["output_path"] = out_file
+    stats["top_module"] = top
+    stats["clock_ports"] = sorted(clock_ports)
+    stats["kind_counts"] = dict(kind_counts)
+    stats["wide_report"] = tc_ir.wide_report
+    if verbose:
+        status = ("experimental: component bodies ignored, pin and wire checks passed"
+                  if layout == "blackbox-extreme" else "0 DRC!")
+        print(
+            f"      Wrote {out_file} ({stats['bytes']} bytes, "
+            f"{stats['components']} comps, {stats['wires']} wires, "
+            f"{stats['width']}x{stats['height']} = {stats['area']} cells^2, {status})"
+        )
+
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "pipeline":
+        return _pipeline_main(argv[1:])
+    if argv and argv[0] == "reroute":
+        from .structured_routing import main as reroute
+        reroute(argv[1:], prog="verilog2tc reroute")
+        return 0
+    if argv and argv[0] == "compact":
+        from .tc_channel_compaction import main as compact
+        compact(argv[1:], prog="verilog2tc compact")
+        return 0
+
+    if argv and argv[0] == "compact-topology":
+        from .tc_topology_compaction import main as compact_topology
+        return compact_topology(argv[1:])
+
+    ap = argparse.ArgumentParser(
+        prog="verilog2tc",
+        description="Compile Verilog RTL into Turing Complete v16 components or architecture boards (circuit.data).",
+        epilog="Other commands: pipeline --help, reroute --help, compact --help, compact-topology --help.",
+    )
+    ap.add_argument("verilog", nargs="+", help="Input Verilog (.v/.sv) file(s)")
+    ap.add_argument("-t", "--top", default=None, help="Top module name (default: auto-detect)")
+    ap.add_argument("-o", "--output", required=True, help="Flat circuit.data file/folder or new hierarchical package directory")
+    ap.add_argument("-d", "--desc", default="", help="Custom component description in Turing Complete")
+    ap.add_argument("-v", "--verify", action="store_true", help="Verify equivalence against Icarus Verilog")
+    ap.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
+    ap.add_argument("-l", "--layout", choices=("semantic", "topology", "constructive", "auto", "maze", "channels", "pcl", "blackbox", "blackbox-extreme"),
+                    help="Placement and routing strategy (default: auto, semantic for hierarchy). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Blackbox packs for area with external I/O rails. Experimental blackbox-extreme ignores component bodies.")
+    ap.add_argument("--fallback", choices=("strict", "local", "adaptive"),
+                    help="Flat export recovery: same backend only, local repair, or backend switch")
+    ap.add_argument("-s", "--layout-style", choices=("readable", "compact", "hierarchical"),
+                    help="Layout objective (default: readable)")
+    ap.add_argument("--objective", choices=("readable", "balanced", "compact"),
+                    help="Quality objective; overrides --layout-style")
+    ap.add_argument("--organization", choices=("adaptive", "flat", "hierarchical"),
+                    help="Space organization strategy")
+    ap.add_argument("--signal-organization",
+                    choices=("adaptive", "component_driven", "backbone_driven"),
+                    help="Topology signal organization strategy")
+    ap.add_argument("--effort", choices=("fast", "normal", "thorough"),
+                    help="Search effort: fast, normal (default), thorough")
+    ap.add_argument("--target", choices=("foundry", "architecture"), default="foundry",
+                    help="Export a placeable component (default) or standalone architecture board")
+    ap.add_argument("--hierarchy", choices=("flat", "preserve"), default="flat",
+                    help="Flatten RTL (default) or preserve instances in a package named after the top module")
+    ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
+    ap.add_argument("--layout-seed", type=int, help="Deterministic seed for stable component IDs")
+    ap.add_argument("--layout-debug", action="store_true",
+                    help="Write structure tree, constraints and placement candidate JSON")
+    ap.add_argument("--routing-debug", action="store_true", help="Write channels, tracks and routed-net JSON")
+    ap.add_argument("--export-svg", "--preview", action="store_true", help="Write an SVG layout preview")
+    ap.add_argument("--debug", action="store_true", help="Write layout and routing diagnostics and SVG previews")
+    ap.add_argument("--debug-dir", help="Directory for requested debug outputs")
+    ap.add_argument("-q", "--quiet", action="store_true", help="Reduce log output")
+    args = ap.parse_args(argv)
+    preserve = args.hierarchy == "preserve"
+    if args.layout is None:
+        args.layout = "semantic" if preserve else "auto"
+    if args.debug:
+        args.layout_debug = args.routing_debug = args.export_svg = True
+
+    try:
+        resolved = ConfigResolver.resolve(
+            mode=args.layout,
+            json_path=args.layout_config,
+            cli_overrides={
+                "objective": args.objective,
+                "organization": args.organization,
+                "signal_organization": args.signal_organization,
+                "effort": args.effort,
+                "seed": args.layout_seed,
+                "layout_style": args.layout_style,
+            },
+        )
+        ConfigResolver.record_mode_usage(resolved, args.layout)
+        config = resolved.config
+        if args.cycles < 1:
+            raise ValueError("--cycles must be positive")
+        topology_feedback = args.layout in {"auto", "topology"} and not preserve
+        if preserve:
+            if args.fallback:
+                raise ValueError("--fallback applies to flat exports only")
+            _compile_hierarchy(args, config)
+            return 0
+        compile_verilog_to_tc(
+            verilog_files=args.verilog, output_path=args.output, top_module=args.top,
+            description=args.desc, verify=args.verify, cycles=args.cycles, verbose=not args.quiet,
+            layout=args.layout, layout_config=config, layout_debug=args.layout_debug,
+            routing_debug=args.routing_debug, export_svg=args.export_svg, debug_dir=args.debug_dir,
+            config_metadata=resolved, topology_feedback=topology_feedback, fallback=args.fallback,
+            target=args.target,
+        )
+    except (ValueError, TypeError, AssertionError, RuntimeError, OSError) as error:
+        print(f"verilog2tc: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+
+def _pipeline_main(argv: list[str]) -> int:
+    from .structured_routing import run as reroute
+    from .tc_channel_compaction import run as compact
+
+    parser = argparse.ArgumentParser(
+        prog="verilog2tc pipeline",
+        description="Compile with Constructive layout, reroute on fixed anchors, and compact empty channels.",
+    )
+    parser.add_argument("verilog", nargs="+", help="Input Verilog (.v/.sv) file(s)")
+    parser.add_argument("-o", "--output", type=Path, required=True, help="New output directory")
+    parser.add_argument("-t", "--top", help="Top module name (default: auto-detect)")
+    parser.add_argument("-v", "--verify", action="store_true", help="Verify the final circuit against Icarus Verilog")
+    parser.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
+    parser.add_argument("-c", "--layout-config", type=Path, help="JSON configuration for layout and rerouting")
+    parser.add_argument("-s", "--layout-style", choices=("readable", "compact", "hierarchical"),
+                        help="Constructive layout objective (default: readable)")
+    parser.add_argument("--objective", choices=("readable", "balanced", "compact"))
+    parser.add_argument("--organization", choices=("adaptive", "flat", "hierarchical"))
+    parser.add_argument("--signal-organization",
+                        choices=("adaptive", "component_driven", "backbone_driven"))
+    parser.add_argument("--effort", choices=("fast", "normal", "thorough"))
+    parser.add_argument("--layout-seed", type=int, help="Override the configured layout seed")
+    parser.add_argument("-x", "--keep-x", type=int, default=6, help="Horizontal channel slack (default: 6)")
+    parser.add_argument("-y", "--keep-y", type=int, default=4, help="Vertical channel slack (default: 4)")
+    args = parser.parse_args(argv)
+    stage = "setup"
+
+    try:
+        if args.cycles < 1:
+            raise ValueError("--cycles must be positive")
+        keep = (args.keep_x, args.keep_y)
+        if min(keep) < 2:
+            raise ValueError("--keep-x and --keep-y must each be at least 2")
+        resolved = ConfigResolver.resolve(
+            mode="constructive",
+            json_path=args.layout_config,
+            cli_overrides={
+                "objective": args.objective,
+                "organization": args.organization,
+                "signal_organization": args.signal_organization,
+                "effort": args.effort,
+                "seed": args.layout_seed,
+                "layout_style": args.layout_style,
+            },
+        )
+        ConfigResolver.record_mode_usage(resolved, "constructive")
+        config = resolved.config
+        if args.output.exists():
+            raise FileExistsError(f"Choose a new pipeline output directory: {args.output}")
+        args.output.mkdir(parents=True, exist_ok=False)
+        compiled = args.output / "01_compiled"
+        routed = args.output / "02_rerouted"
+        compacted = args.output / "03_compacted"
+
+        stage = "compile"
+        stats = compile_verilog_to_tc(
+            verilog_files=args.verilog, output_path=str(compiled), top_module=args.top,
+            layout="constructive", layout_config=config,
+            layout_debug=True, routing_debug=True, export_svg=True,
+            config_metadata=resolved,
+        )
+        top = stats["top_module"]
+
+        stage = "reroute"
+        reroute(Path(stats["output_path"]), routed, top=top, config=config, ablation=False)
+
+        stage = "compact"
+        compact(routed / "circuit.data", compacted, routed / "layout_debug",
+                args.verilog if args.verify else [], top, keep,
+                cycles=args.cycles, clock_ports=set(stats["clock_ports"]))
+        final = args.output / "circuit.data"
+        shutil.copyfile(compacted / "circuit.data", final)
+    except (ValueError, TypeError, AssertionError, RuntimeError, OSError) as error:
+        print(f"verilog2tc pipeline ({stage}): {error}", file=sys.stderr)
+        return 1
+    print(f"Final circuit: {final}")
+    return 0
+
+
+def _compile_hierarchy(args, config):
+    if args.layout in {"maze", "pcl", "blackbox", "blackbox-extreme"}:
+        raise ValueError("--hierarchy preserve uses channel routing for chip pins")
+    if args.layout_debug or args.routing_debug or args.export_svg:
+        raise ValueError("Hierarchical packages include hierarchy.json; flat-layout debug flags require a flat export")
+    output = Path(args.output).resolve()
+    if output.exists():
+        raise FileExistsError(f"Choose a new package directory: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=".verilog2tc-hierarchy-") as scratch:
+        package = Path(scratch) / "package"
+        design, top = run_yosys_to_json(args.verilog, args.top, verbose=not args.quiet, flatten=False)
+        name = re.sub(r"[^A-Za-z0-9_-]+", "_", top)
+        export = export_hierarchy(design, top, package, name, config,
+                                  top_kind=args.target,
+                                  layout_mode=args.layout)
+        if args.verify:
+            flat, _ = run_yosys_to_json(args.verilog, top, verbose=not args.quiet)
+            reference, _ = map_yosys_to_tc(flat, top)
+            verify_against_iverilog(args.verilog, top, reference, str(export.top_path),
+                                    export.clocks, cycles=args.cycles, routed_netlist=export.graph)
+            if not args.quiet:
+                print(f"Verified hierarchy against Verilog for {args.cycles} cycles.")
+        package.rename(output)
+    if not args.quiet:
+        print(f"Exported {export.top_kind} top and {len(export.definitions)} Foundry definitions to {output}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

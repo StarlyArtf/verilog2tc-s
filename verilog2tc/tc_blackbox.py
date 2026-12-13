@@ -1,0 +1,291 @@
+"""Area-first flat packing. Routing gets a fixed board until it fails."""
+from collections import defaultdict
+from math import sqrt
+
+from .tc_floorplan import Grammar
+from .tc_geometry import footprint
+from .tc_layout_invariants import (
+    PORT_KINDS, check_port_boundaries, footprint_bounds, port_order,
+)
+from .tc_place import compute_levels
+from .tc_primitives import DECODER_PIN, DECODER_PINS, live_inputs, wire_inputs
+from .tc_regions import RIGID, selected_regions
+from .tc_search_budget import checkpoint, timed
+from .tc_workshop import CANVASES, require_size
+
+
+def check_boundary(parts, shapes, wires):
+    check_port_boundaries(parts, shapes, gaps=(1, 1))
+    for part, shape in zip(parts, shapes, strict=True):
+        if part["kind"] == "cc_input":
+            if any(x < shape.output[0] for w in wires for x, _ in w["points"]):
+                raise ValueError("Wire outside blackbox input edge")
+            break
+    for part, shape in zip(parts, shapes, strict=True):
+        if part["kind"] == "cc_output":
+            if any(x > shape.inputs[0][0] for w in wires for x, _ in w["points"]):
+                raise ValueError("Wire outside blackbox output edge")
+            break
+
+
+def _consumer_levels(graph, levels):
+    """Move slack towards sources without following feedback across storage."""
+    users = defaultdict(list)
+    for node in graph.nodes:
+        for source in live_inputs(node):
+            users[source].append(node["id"])
+    for i in reversed(graph.topo_order()):
+        if users[i] and graph.nodes[i]["kind"] not in PORT_KINDS:
+            levels[i] = min(levels[j] for j in users[i])-1
+
+
+def _blocks(graph, recognition, config, gap, consumer_order):
+    """Pack mandatory patterns as one rectangle, with a shared physical pitch."""
+    levels = compute_levels(graph)
+    if consumer_order:
+        _consumer_levels(graph, levels)
+    pads = defaultdict(list)
+    core = set()
+    for n in graph.nodes:
+        if n["kind"] == DECODER_PIN:
+            pads[n["inputs"][0]].append(n["id"])
+        elif n["kind"] not in PORT_KINDS:
+            core.add(n["id"])
+    groups = []
+    grammar = Grammar(graph, recognition, config, orientation="wide", compact=True)
+    for item in selected_regions(recognition.root):
+        if item.kind in RIGID:
+            slots = grammar.layout(item).slots
+            groups.append({i: p for i, p in slots.items() if i in core})
+            core.difference_update(slots)
+    groups.extend({i: (0, 0)} for i in sorted(core))
+    groups = [group for group in groups if group]
+    groups.sort(key=lambda group: (min(levels[i] for i in group), min(group)))
+    for group in groups:
+        kinds = {i: graph.nodes[i]["kind"] for i in group}
+        x0, y0, x1, y1 = footprint_bounds(footprint(k, (0, 0)) for k in set(kinds.values()))
+        px, py = x1-x0+1+gap[0], y1-y0+1+gap[1]
+        anchors = {i: (x*px, y*py) for i, (x, y) in group.items()}
+        left, top, right, bottom = footprint_bounds(footprint(kinds[i], p) for i, p in anchors.items())
+        for owner in group:
+            for pad in pads.get(owner, ()):
+                idx = graph.nodes[pad]["settings"][0]
+                dx, dy = DECODER_PINS[kinds[owner]][idx]
+                x, y = anchors[owner]
+                anchors[pad] = x+dx, y+dy
+        yield right-left+1, bottom-top+1, {i: (x-left, y-top) for i, (x, y) in anchors.items()}
+
+
+def _columns(blocks, height, gap):
+    """Stack full footprint boxes. Zero gap permits adjacent bodies."""
+    x = y = width = used = 0
+    columns = defaultdict(list)
+    for w, h, offsets in blocks:
+        if y and y+h > height:
+            x += width + gap[0]
+            y = width = 0
+        columns[x].append((y, h, offsets))
+        width = max(width, w)
+        used = max(used, y+h)
+        y += h + gap[1]
+    return columns, x+width, used
+
+
+@timed("placement")
+def _pack(graph, recognition, config, gap, consumer_order=False):
+    blocks = list(_blocks(graph, recognition, config, gap, consumer_order))
+    inputs, outputs = (port_order(graph.nodes, kind) for kind in ("cc_input", "cc_output"))
+    port_height = 8*(max(len(inputs), len(outputs))-1)+5
+    minimum = max(port_height, max((h for _, h, _ in blocks), default=1))
+    side = CANVASES[config.canvas_target][1]
+    ideal = sqrt(sum((w+gap[0])*(h+gap[1]) for w, h, _ in blocks))
+    heights = {minimum, side}
+    steps = {"fast": 4, "normal": 10, "thorough": 20}[config.effort]
+    for step in range(steps+1):
+        heights.add(max(minimum, min(side, round(ideal*(0.5+2*step/steps)))))
+    best = None
+    for limit in sorted(heights):
+        checkpoint()
+        columns, width, height = _columns(blocks, limit, gap)
+        height = max(port_height, height)
+        clearance = gap[0] + gap[1]
+        left = -4-clearance
+        right = max(width+3+clearance, left+8)
+        pos = {}
+        for nodes, x in ((inputs, left), (outputs, right)):
+            start = (height-1-8*(len(nodes)-1))//2
+            pos.update({n: (x, start+8*j) for j, n in enumerate(nodes)})
+        width = (right+3 if outputs else width) - (left-2 if inputs else 0)
+        key = (max(width, height) > side, width*height, max(width, height))
+        if best is None or key < best[0]:
+            best = key, pos, width, height, columns
+    _, pos, width, height, columns = best
+    for x, stack in columns.items():
+        last, h, _ = stack[-1]
+        slack = height-last-h
+        def input_row(entry):
+            rows = [pos[p][1] for n in entry[2] for p in wire_inputs(graph.nodes[n]) if p in pos]
+            return sum(rows)/len(rows) if rows else height/2
+
+        # Ordering within the same column has zero area cost.
+        y = 0
+        for j, (_, h, offsets) in enumerate(sorted(stack, key=input_row)):
+            top = y + slack*(2*j+1)//(2*len(stack))
+            pos.update({i: (x+dx, top+dy) for i, (dx, dy) in offsets.items()})
+            y += h + gap[1]
+    require_size((0, 0, width-1, height-1), target=config.canvas_target)
+    return pos, width, height
+
+
+def _sealed(router, live):
+    # A terminal surrounded on all sides cannot even start an A* path.
+    return {net for (x, y), net in router.pin_net.items() if net in live and not any(
+        router._can_use_cell(x+dx, y+dy, 0, net, is_via=True)
+        for dx, dy in router.DIRECTIONS)}
+
+
+@timed("placement")
+def _pack_pins(graph, recognition, config, pitch, consumer_order):
+    """Stack overlapping blocks by pin coordinates, keeping each rigid group intact."""
+    from .tc_geometry import layout_footprint
+
+    blocks = list(_blocks(graph, recognition, config, (0, 0), consumer_order))
+    inputs, outputs = (port_order(graph.nodes, kind) for kind in ("cc_input", "cc_output"))
+    port_height = 8*(max(len(inputs), len(outputs))-1)+5
+    limit = max(port_height, max((h for _, h, _ in blocks), default=1),
+                round(sqrt(len(blocks)*pitch[0]*pitch[1])))
+    x = y = width = height = 0
+    pos = {}
+    occupied = set()
+    for w, h, offsets in blocks:
+        checkpoint()
+        pins = set()
+        for i, anchor in offsets.items():
+            shape = layout_footprint(graph.nodes[i]["kind"], anchor)
+            pins.update(shape.inputs)
+            pins.update(shape.outputs)
+        # A collision advances the trial by one cell, not by a body width.
+        while True:
+            if y+h > limit:
+                x += pitch[0]
+                y = 0
+            if not any((x+dx, y+dy) in occupied for dx, dy in pins):
+                break
+            y += 1
+        occupied.update((x+dx, y+dy) for dx, dy in pins)
+        pos.update({i: (x+dx, y+dy) for i, (dx, dy) in offsets.items()})
+        width = max(width, x+w)
+        height = max(height, y+h)
+        y += pitch[1]
+
+    height = max(height, port_height)
+    clearance = pitch[0]-1
+    left = -4-clearance
+    right = max(width+3+clearance, left+8)
+    for nodes, col in ((inputs, left), (outputs, right)):
+        start = (height-1-8*(len(nodes)-1))//2
+        pos.update({n: (col, start+8*j) for j, n in enumerate(nodes)})
+    width = (right+3 if outputs else width) - (left-2 if inputs else 0)
+    require_size((0, 0, width-1, height-1), target=config.canvas_target)
+    return pos, width, height
+
+
+def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extreme=False):
+    from .tc_route import MazeRouter, RoutingFailure
+    from .tc_diagonal import finish_failed
+
+    live = {src for node in graph.nodes for src in wire_inputs(node)}
+    # Keep small steps near contact, then open wider tracks for dense cuts.
+    gaps = [(0, 0), (1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (4, 3)]
+    count = min(len(gaps), config.layout.layout_feedback_iterations+3)
+    schedule = [(gap, False) for gap in gaps[:count]]
+    # Before paying for wide routing channels, cluster drivers with their
+    # earliest consumers. This reduces the number of nets crossing each cut.
+    if config.effort != "fast":
+        schedule.extend([((3, 2), True), ((4, 3), True)])
+    schedule.extend([((5, 5), False), ((7, 4), False)])
+    if extreme:
+        pitches = [(1, 1), (2, 2), (3, 2), (4, 3)]
+        if config.effort == "fast":
+            pitches = pitches[::2]
+        elif config.effort == "thorough":
+            pitches.insert(1, (2, 1))
+        # A dense pin array can saturate routing cuts. Try consumer-ordered
+        # columns before the widest pitches, still routing through bodies.
+        retries = [(2, 1), (3, 2), (4, 3)]
+        if config.effort == "thorough":
+            retries.insert(0, (1, 1))
+        schedule = [(gap, True) for gap in retries] + schedule[-2:]
+    else:
+        pitches = []
+    trials = [(p, True, True) for p in pitches]
+    trials.extend((gap, order, False) for gap, order in schedule)
+    for gap, consumer_order, pins_only in trials:
+        pack = _pack_pins if pins_only else _pack
+        pos, width, height = pack(graph, recognition, config, gap, consumer_order)
+        router = MazeRouter(graph, pos, pad=0, config=config, nets=nets, ignore_bodies=extreme)
+        for node in graph.nodes:
+            shape = router.footprints[node["id"]]
+            if node["kind"] == "cc_input":
+                router.xmin = shape.output[0]
+            elif node["kind"] == "cc_output":
+                router.xmax = shape.inputs[0][0]
+        margin = min((CANVASES[config.canvas_target][1]-height)//2, 10)
+        dense = (gap in gaps and not consumer_order) or (pins_only and gap[0] <= 3)
+        pad = min(margin, 2 if dense else 10)
+        router.ymin -= pad
+        router.ymax += pad
+        failed = _sealed(router, live)
+        trial = dict(gap=gap, width=width, height=height, sealed=len(failed),
+                     order="consumer" if consumer_order else "source")
+        if pins_only:
+            trial["pin_pitch"] = trial.pop("gap")
+        attempts.append(trial)
+        if not failed or all(len(nets[n].sinks) == 1 for n in failed):
+            # Exhaust wire-only recovery before opening any component gaps.
+            rounds = config.routing.ripup_iterations
+            if dense:
+                router.expansion_limit = config.routing.search_budget * max(1, len(live)//48)
+                rounds = min(rounds, 2)
+            elif consumer_order and (not extreme or pins_only):
+                router.expansion_limit = config.routing.search_budget * max(4, len(live)//16)
+            else:
+                router.expansion_limit = config.routing.search_budget * max(4, len(live)//6)
+            ok, _ = router.route_all(rounds, fanout_first=True)
+            if not ok and margin > pad:
+                router.ymin -= margin-pad
+                router.ymax += margin-pad
+                router.expansion_limit = router.search_expansions + config.routing.search_budget
+                ok, _ = router.route_all(0,
+                                         active_nets=set(router.failed_nets), fanout_first=True)
+            trial["expansions"] = router.search_expansions
+            failed = router.failed_nets
+            if ok:
+                trial["routed"] = True
+                return pos, router.export_wires()
+            rescued = finish_failed(router)
+            if rescued is not None:
+                trial.update(routed=True, diagonal_rescue=len(failed))
+                return pos, rescued
+        trial.update(routed=False, failed=len(failed))
+        if verbose:
+            print(f"  [{'blackbox-extreme' if extreme else 'blackbox'}] {width}x{height} "
+                  f"{'pitch' if pins_only else 'gap'}={gap} failed={len(failed)}")
+    raise RoutingFailure(f"Blackbox routing failed after {attempts}")
+
+
+def body_contacts(board):
+    """Report the real physical intersections omitted from extreme DRC."""
+    from collections import Counter
+    from .tc_layout_quality import _wire_cells
+
+    shapes = [footprint(c["kind"], c["pos"], c["rot"]) for c in board["components"]]
+    bodies = Counter(p for shape in shapes for p in shape.body)
+    wire_sites = set()
+    for wire in board["wires"]:
+        wire_sites.update(_wire_cells(wire["points"]))
+    return {
+        "overlapping_body_cells": sum(count > 1 for count in bodies.values()),
+        "pins_in_body": sum(p in bodies for shape in shapes for p in (*shape.inputs, *shape.outputs)),
+        "wire_cells_in_body": len(wire_sites.intersection(bodies)),
+    }

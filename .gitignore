@@ -1,0 +1,20 @@
+# Generated boards, previews, and layout diagnostics
+/out/
+/build/
+
+# Local tool state and temporary synthesis directories
+/.semantic-tmp/
+/.semantic-yosys/
+/.superpowers/
+/.ua/
+
+# Python and packaging output
+/.venv/
+/dist/
+/*.egg-info/
+**/__pycache__/
+*.py[cod]
+
+# Release archives are uploaded as GitHub release assets
+/*.zip
+/*.whl

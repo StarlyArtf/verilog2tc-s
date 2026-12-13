@@ -1,0 +1,402 @@
+# Verilog转TC (`verilog2tc`)
+
+将 **Verilog RTL** 直接编译为 **Turing Complete (图灵完备) v16 自定义元件或独立架构板 (`circuit.data`)** 的编译器工具链。
+
+> **衍生项目说明：** 本项目基于末影苦力怕的 `verilog2tc` 修改而成，添加了更好的布局器，修复了原版的一些问题。
+
+## 核心特点
+
+1. **字级综合（Word-level Synthesis）**。Yosys 保留加法、移位和寄存器等字级单元，由转换器映射到 TC 原生元件。
+2. **原生元件映射与自动模式融合**
+   - **存储与控制**：`register_word` / `register_bit`（寄存器）、`counter`（计数器，自动识别 `q <= q + 1` 与带载入/复位的计数器）、原生 v16 RAM（多端口 SRAM、可配置流水线的 DRAM）、`constant`（常量）、`mux_word`（多位选择器）、`switch_word` / `switch_bit`（开关）。单比特常量使用原生 `on` / `off`。单比特选择器先做常量传播和代数化简，其余情况展开为 NOT、AND 和 OR 门，以兼容游戏加载。
+   - **算术与比较**：`add`（加法器）、`mul`（乘法器）、`div`（整除器，支持无符号及有符号）、`mod`（模余器，支持无符号及有符号）、`less_s` / `less_u`（有符号/无符号小于，自动派生 `>`, `<=`, `>=`）、`equal`（判等器）、`inc`（递增器，自动融合 `a + 1`）、`neg`（取反器，自动融合 `-a` 与 `a - b`）
+   - **译码**：成组常量判等保持为离散比较和选择逻辑，不融合成原生译码器，从而避免额外的固定引脚布局约束。
+   - **位计数与移位**：`clz`（前导零计数器）、`ctz`（尾随零计数器）、`ror`（循环右移器）、`asr`（算术右移器）、`lsr`（逻辑右移器）、`rol`（循环左移器，自动识别 `(a << s) | (a >> (W-s))`）、`lsl`（逻辑左移器）
+   - **按位逻辑**：`and_word` / `or_word` / `not_word` / `nand_word` / `nor_word` / `xnor_word` / `xor_word` 及对应 1-bit 门（自动融合 `~(a & b)` → `nand`、`~(a | b)` → `nor`、`~(a ^ b)` → `xnor`）
+3. **架构感知自动布局布线**。平面导出默认启用 `auto`，按结构、规模和搜索档位选择已有算法。混合电路可以在同一网格上组合多种[区域布局和布线策略](docs/regional-layout.md)。按元件、引脚和布线的整体范围居中，超出目标画布（工坊 128×128 大格，架构板 255×255 大格）时尝试其他合法候选。详见[搜索档位与工坊边界](docs/workshop-layout.md)。
+4. **导出验证**。生成文件前做 DRC（几何合法性）和回读 LVS（元件参数及逐引脚连接）。使用 `--verify` 还可对同一组边界值和随机输入，比较 Icarus Verilog、TC-IR 和回读电路的逐拍行为。
+
+## 快速使用
+
+编译需要 Python 3.10+ 和 Yosys。使用 `--verify` 或运行端到端测试时，还需要 Icarus Verilog 的 `iverilog` 和 `vvp`。在 Windows 上，转换器先查找 PATH，再查找 WSL 的 `Ubuntu` 发行版。
+
+```bash
+# 编译单个 Verilog 模块并验证 200 拍
+python -m verilog2tc tests/test_alu.v -o out/full_alu -v
+
+# 运行内置全套端到端测试
+python tests/run_tests.py
+```
+
+内置端到端测试会重新编译 `full_alu`（算术逻辑单元）、`bitops_unit`（位运算）和 `counter_fsm`（计数器与寄存器），并分别验证 200 拍。
+
+### 原生 RAM
+
+默认生成小端序 SRAM，读延迟为 0。可在每个数组声明前单独指定类型、流水线深度和端序。下面的 [64 位 DRAM 示例](examples/native_dram.v) 使用大端序，读延迟为 3 拍。
+
+```verilog
+(* tc_ram_type = "DRAM", tc_pipeline_depth = 3, tc_little_endian = 0 *)
+reg [63:0] mem [0:31];
+reg [63:0] first = 0, second = 0, q = 0;
+always @(posedge clk) begin
+    if (we) mem[wa] <= data;
+    first <= mem[ra];
+    second <= first;
+    q <= second;
+end
+```
+
+| Verilog 属性 | 默认值 | 可选值 |
+|---|---|---|
+| `tc_ram_type` | `"SRAM"` | `"SRAM"` 或 `"DRAM"` |
+| `tc_pipeline_depth` | `0` | SRAM 仅允许 0，DRAM 允许 0 到 31 |
+| `tc_little_endian` | `1` | 1 为小端，0 为大端 |
+
+**流水线与验证**　Verilog 仿真器忽略这些属性。要保持逐拍等价，请在每个读口后写出与深度相同数量的上升沿寄存器。转换器把连续、独占、无复位和无使能的寄存器合并到 DRAM 内。上例的总读延迟是 3 拍。未匹配到寄存器时，转换器会警告并按属性增加读延迟，此时 `--verify` 仍比较原始 RTL，可能报时序不一致。仅匹配到部分级数时会报错。
+
+**容量和端口**　容量由数组深度乘以每字字节数决定，单个数组不能超过编译主机的物理内存。这个上限不保证游戏运行时有足够的空闲内存。数组从 0 开始，深度为 2 的幂。16、32、64 位数组的下标分别乘以 2、4、8，转换为字节地址。每个 RAM 使用 32 位字节地址，超过 4 GiB 的数组按 4 GiB 分块，高位地址选择对应的 RAM。DRAM 的读块选择信号也延迟相同拍数。
+
+[双读双写示例](examples/multiport_ram.v) 生成一个 `ram`、两个 `load_port` 和两个 `store_port`。
+
+```powershell
+py -3.14 -m verilog2tc examples/native_ram.v -t native_ram --target architecture -o out/native-ram-architecture --verify -n 200
+py -3.14 -m verilog2tc examples/multiport_ram.v -t multiport_ram --target architecture -o out/multiport-ram-architecture --verify -n 500
+py -3.14 -m verilog2tc examples/native_dram.v -t native_dram --target architecture -o out/native-dram --verify -n 500
+```
+
+- 每个数组至少有一个无条件读口。写口共用同一个上升沿时钟，地址、数据和使能信号相互独立。
+- Verilog 数组推断使用统一的 8、16、32 或 64 位字宽。回读已有电路时可以解析同一 RAM 上的不同位宽端口。
+- 仅支持全字写和零初始化。字节写掩码、非零初始化和持久化初始化仍不支持。
+- 读口位于写口上方，同拍访问同一地址时采样写入前的旧值，经过指定延迟后输出。
+- 同一拍写不同地址时，各次写入都生效。同一个 `always` 块内对同一地址进行多次非阻塞写入时，最后一次使能的写入生效。不同 `always` 块同时写同一地址时，Verilog 未定义先后顺序，转换器按 Yosys 的 `PORTID` 从小到大执行。请在 RTL 中避免这种冲突。
+
+## 布局与布线 CLI
+
+CLI 有两类入口：
+
+1. **从 RTL 编译**：用 `-l` / `--layout` 选择整套布局布线策略。
+2. **后处理已有电路**：用 `reroute` 保持元件位置和旋转并重布线，或用 `compact` 收紧合法的空通道。
+
+`pipeline` 串联编译、重布线和压缩；`compact-topology` 是从 RTL 开始的专用拓扑压缩工作流。
+
+平面导出和层次导出的默认策略有以下区别。
+
+| 写法 | 实际策略 |
+| --- | --- |
+| 省略 `--layout` | 平面导出使用 `auto`，层次导出使用 `semantic`。 |
+| 显式 `--layout topology` | 固定使用 Stage 4.5 布线反馈。 |
+
+层次导出也可以显式使用 `--hierarchy preserve -l auto`。每个模块变体先独立完成 auto 布局和局部联合优化，再生成 Foundry 子元件，并由顶层 Architecture 或 Foundry 板实例化。`hierarchy.json` 中每个定义的 `layout.local_portfolio` 会保留该模块的联合候选与局部回退记录。
+
+父模块的 custom 实例会按真实芯片引脚形状参与接口规划。导出器生成顶部带、底部带、最近边分布和左右分栏等候选，根据代理网络位置为每个实例选择独立二维坐标，并把输入输出放在靠近原连接方向的边界。候选完成联合桥接后，按面积、空白、线长和交叉共同评分；接口通道间距由端口数量动态计算，安全时再执行空行/空列压实。上述算法不依赖具体模块名称。
+
+编译器不融合译码器，因此普通 RTL 不会因为成组常量判等切换到专用译码器布局。用 `--layout-debug` 查看 `layout_debug/layout.json` 的 `selected`，可以确认实际采用的布局。
+
+`auto` 的正常档和精细档在选出一个或多个合法骨架后，会运行局部组合协调器。每个局部问题同时接收拓扑模式给出的结构坐标、亲和/引脚放置给出的细化，以及区域平移给出的空间修正；这些结果先合成同一个局部候选，再联合重布受影响网络并评分，最后整组提交或整组回退。单个局部问题失败不会触发整板后端回退。快速档不增加这轮搜索。`stats["local_portfolio"]` 记录问题、贡献算法、受影响网络、联合试布结果和局部回退次数。
+
+| 布局模式 | 用途 |
+| --- | --- |
+| `semantic` | 识别 MUX、进位链、寄存器等结构，再做区域布局和结构感知布线。 |
+| `topology` | Stage 4.5。基于真实引脚、共享信号骨架和局部亲和性生成候选，再用布线反馈修正，必要时保留合法回退。 |
+| `constructive` | 从边界和真实连接逐步构造布局，使用有限束搜索、局部试布线和迷宫路由。`pipeline` 固定从此模式开始。 |
+| `pcl` | 生产消费布局（Producer-Consumer Layout，PCL）。先规划输入和中间产物的共享主干线，再按上下游引脚顺序放置元件。适合多端口 RAM 和共享信号密集的扁平电路。 |
+| `channels` | 按逻辑层级或平衡列组织元件，再分配通道和接入轨道。适合需要控制搜索量的大电路。 |
+| `blackbox-extreme` | 实验性扁平布局。允许内部元件实体重叠、导线穿过元件，保留引脚和导线电气检查。仅显式启用。[使用限制](docs/workshop-layout.md#blackbox-extreme) |
+| `blackbox` | 面积优先。按真实占地紧排，输入在最左侧，输出在最右侧。固定位置布线失败后才放宽间距。支持 45° 斜线与布线后压缩。[约束与诊断](docs/workshop-layout.md#blackbox) |
+| `maze` | 紧凑网格放置，再用直线、L/Z 形和 A* 绕障布线。 |
+| `auto` | 按规模和功能结构调度后端。快速档跳过额外物理反馈，标准档和精细档按预算启用反馈，精细档还可跨后端比较已回读的合法方案。 |
+
+### 生产消费布局（Producer-Consumer Layout，PCL）
+
+用 `-l pcl` 显式选择。支持扁平工坊元件和架构板，保留层次的导出暂不支持。默认 `auto` 的选择策略保持不变。
+
+PCL 先把 RAM 本体和端口视为一个整体，把每个信号的生产者、消费者引脚和时序反馈关系记录下来。共享输入与共享中间产物优先预留主干线，单消费者信号直接寻路。布局从消费者的引脚顺序反推上游位置，再向下游调整分支线。互不接触的信号区间可共用轨道。带 RAM 的电路保持端口朝上、数据流向右。没有 RAM 且允许旋转时，标准档还尝试横向主干线。
+
+名称和核心概念固定如下：
+
+| 项目 | 名称 |
+| --- | --- |
+| 中文名称 | 生产消费布局 |
+| 英文名称 | Producer-Consumer Layout |
+| 简写 | PCL |
+| CLI 参数 | `--layout pcl` |
+| Python 模块 | `tc_pcl.py` |
+
+- 生产者（Producer）：产生信号的元件。
+- 消费者（Consumer）：使用信号的元件。
+- 产物（Product）：生产者输出的信号。
+- 主干线（Trunk）：供多个消费者共享的信号线。
+- 分支线（Branch）：主干线到消费者引脚的连接。
+
+普通逻辑元件同时是上一级的消费者和下一级的生产者。PCL 的核心原则是先规划信号网络，再根据生产消费关系决定元件的位置和朝向。
+
+在相同目标和验证周期下比较两种布局：
+
+```powershell
+foreach ($mode in @('pcl', 'channels')) {
+    py -3.14 -m verilog2tc examples/multiport_ram.v -t multiport_ram -l $mode --target architecture --verify -n 500 --debug -o "out/pcl-compare/$mode"
+}
+```
+
+每个输出目录的 `layout_debug/layout_metrics.json` 记录回读后的面积、线长、交叉和转弯。PCL 额外输出 `layout_debug/pcl.json`，其中 `shared_products` 列出共享信号，`routed_trunks` 列出实际按预留主干布通的信号。预留轨道无法接入时，布线器可以改用分支树。
+
+### 稳定用法
+
+在项目根目录运行。已安装包时，可将 `py -3.14 -m verilog2tc` 换成 `verilog2tc`。`-t` 可省略并自动识别顶层；`-o` 可以指定 `.data` 文件或输出目录。
+
+```powershell
+# 普通编译：显式选择稳定的 semantic 策略并验证 200 周期
+py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -o out/bitops/circuit.data -l semantic --verify --debug
+
+# 为独立后处理生成 Constructive 版图和 layout_debug 元数据
+py -3.14 -m verilog2tc tests/test_alu.v -t full_alu -o out/alu-base -l constructive --debug
+
+# 固定元件位置和旋转重布线，并对照 RTL 验证 200 周期
+py -3.14 -m verilog2tc reroute out/alu-base/circuit.data out/alu-routed -r tests/test_alu.v -t full_alu -n 200 --final-only
+
+# 收紧合法空通道；单独调用时验证周期固定为默认 200
+py -3.14 -m verilog2tc compact out/alu-routed/circuit.data out/alu-compact -r tests/test_alu.v -t full_alu -x 6 -y 4
+```
+
+- 普通编译使用 `-v` / `--verify` 启用 Icarus 有限周期对照，默认 200 周期，可用 `-n` / `--cycles` 修改。
+- `reroute` 保持元件位置和旋转，只重新分配导线。默认保留各阶段，`-f` / `--final-only` 只输出最终阶段。提供 `-r` / `--rtl` 启用对照仿真，可用 `-n` 设置周期数；时序电路可按需用 `--clock` 指定时钟。
+- `compact` 平移完整区域并收紧合法空通道。默认读取输入电路旁的 `layout_debug/`，可用 `-m` / `--metadata` 指定其他元数据目录。`-x` / `--keep-x` 和 `-y` / `--keep-y` 设置横向与纵向通道留白，默认分别为 6 格和 4 格。提供 `-r` 时执行 200 周期对照仿真。
+
+`pipeline` 一键执行 Constructive 编译、固定元件重布线和通道压缩。请使用新的输出目录；`-v` / `--verify` 验证最终压缩产物，`-n` 设置验证周期，`-x 6 -y 4` 是默认的横向、纵向通道留白。
+
+```powershell
+py -3.14 -m verilog2tc pipeline tests/test_alu.v -t full_alu -o out/full_alu-demo -v -n 200 -x 6 -y 4
+```
+
+最终电路为 `out/full_alu-demo/circuit.data`。中间产物和报告位于同一目录下的 `01_compiled/`、`02_rerouted/` 和 `03_compacted/`。
+
+发布说明可突出两条主命令：普通转换使用 `-l semantic --verify`；需要一键重布线和压缩时使用 `pipeline ... -v`。需要拓扑布局时直接使用 `-l topology`，即 Stage 4.5。
+
+### 配置与诊断参数
+
+| 参数 | 用途 |
+| --- | --- |
+| `--objective readable\|balanced\|compact` | 选择质量目标，覆盖旧 `--layout-style` 表达的目标。 |
+| `--organization adaptive\|flat\|hierarchical` | 选择空间组织方式。 |
+| `--signal-organization adaptive\|component_driven\|backbone_driven` | 控制 topology 的信号组织策略。 |
+| `--effort fast\|normal\|thorough` | 快速、标准（默认）、精细。 |
+| `--fallback strict\|local\|adaptive` | 限制平面布局的恢复范围。详见[搜索与边界说明](docs/workshop-layout.md)。 |
+| `-s` / `--layout-style readable\|compact\|hierarchical` | 兼容旧命令的布局风格选项。 |
+| `-c` / `--layout-config FILE` | 读取 JSON 配置。元件、层、模块间距，线距，A* 搜索预算、拆线重布次数及评分权重都在这里。 |
+| `--layout-seed INT` | 指定可复现布局和组件 ID 使用的种子。 |
+| `--layout-debug`、`--routing-debug` | 分别导出布局候选、结构约束，以及通道、轨道和网络诊断。 |
+| `--export-svg` / `--preview` | 导出 SVG 预览。 |
+| `--debug`、`--debug-dir DIR` | `--debug` 同时开启布局、布线和 SVG 输出，目录默认是电路旁的 `layout_debug/`。`--debug-dir` 可改目录。 |
+
+配置优先级从低到高是 **模式默认值 → `--effort` 预设 → JSON → 显式 CLI 参数**。用 `--layout-debug` 查看 `layout_debug/effective_config.json`，它会记录生效值及其来源。完整字段与示例见 [自适应布局配置](docs/adaptive-layout-configuration.md)。
+
+### 拓扑布局
+
+`--layout topology` 固定启用 Stage 4.5 布线反馈，不存在额外的反馈开关，也不提供 CLI 退回 Stage 2.5 的路径。合法标准拓扑布局仍作为质量基线参与保护。反馈也会作用于 topology 失败后合法回退到的 channels/semantic 板。normal/thorough 对超出扁平拓扑阈值的大电路执行有界局部反馈，fast 会跳过这组额外搜索。`--debug` 会生成 `congestion_heatmap.json` 和 `congestion_heatmap.svg`，其中整合真实导线、引脚、交叉和通道容量证据。
+
+```powershell
+py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -o out/bitops-feedback -l topology --verify --debug
+```
+
+`compact-topology` 从 RTL 构造电路后运行拓扑压缩。支持 `-n` 与布局配置参数。可用 `--residual` 导出选择器输入精修前后，或用 `--local-geometry` 导出四个局部布局阶段，两者互斥。
+
+```powershell
+py -3.14 -m verilog2tc compact-topology tests/wide_vector_alu.v -t ALU -o out/topology_compaction/alu
+```
+
+Stage 2.5 至 4.5 的消融矩阵由 `tools/layout_quality_observatory.py` 的内部验收入口运行，详见 [布局质量观测器](docs/layout-quality-observatory.md)；这里的 `Stage` 编号属于较早的布局质量实验，与产品路线“阶段 3/4”不是同一套编号。Stage 4.5 用法见 [布线需求反馈](docs/stage45-routing-feedback.md)，产品阶段 4 的拥塞热图与大电路反馈扩展见 [阶段 4 扩展验收](docs/roadmap-phase4-congestion-feedback-validation.md)。
+
+```bash
+py -3.14 -m verilog2tc --help
+py -3.14 -m verilog2tc pipeline --help
+py -3.14 -m verilog2tc reroute --help
+py -3.14 -m verilog2tc compact --help
+py -3.14 -m verilog2tc compact-topology --help
+```
+
+## 宽向量支持
+
+### 宽向量合法化与动态索引
+
+映射器现在区分逻辑宽度和物理宽度。逻辑值可以超过 64 bit，并在编译阶段保存为有序位段；只有被真实消费者需要的片段才会实体化为不超过 64 bit 的 TC 信号。宽 `concat` 不再立即构造完整物理拼接树。
+
+当前支持：
+
+- `$concat`、`$slice`、宽 `$mux` / `$pmux`、`$bmux`。
+- `$shift` / `$shiftx` 的字对齐动态索引，包括 1、8、16、24、32、64 bit 元素和非二次幂数量。
+- 非对齐动态窗口、有符号偏移、部分越界及零填充分支。
+- 宽按位 AND / OR / XOR / NOT、归约、相等和大小比较。
+- 需求驱动的静态切片：跨越 64 bit 分块的 8、16、32、64 bit 结果只生成必要的合法切片和拼接。
+
+动态字选择会降低为二选一 MUX 树。例如 16 路 32 bit 选择生成 15 个 `mux_word`、四级逻辑深度，并保留原 Yosys Cell ID、选择位、层数和输入元素索引作为 provenance。实际综合已消除的分支不会为了凑固定数量而重新生成。
+
+项目采用明确的二值转换策略：`$shiftx` 的越界部分和输入中的 X/Z 位按 0 处理；`$pmux` 多个选择位同时有效时沿用现有有序优先级。因此对已定义位保证等价，四值仿真中的 X/Z 不声明为完全等价。尚未支持的宽操作会报告操作类型、逻辑宽度、物理限制、源位置和所需 lowering，不会静默截断。
+
+旧版横向产物在 Yosys 中额外执行了 `opt_merge`。当前标准流程在 TC-IR 建图时折叠常量并复用相同的组合表达式。
+
+### 布局配置示例
+
+以下是仍受支持的旧版布局配置。新配置可使用 [schema_version 2](docs/adaptive-layout-configuration.md)。
+
+```json
+{
+  "layout": {
+    "style": "readable",
+    "component_spacing": 4,
+    "layer_spacing": 3,
+    "module_spacing": 8,
+    "pin_clearance": 1,
+    "preserve_hierarchy": true,
+    "align_repeated_components": true,
+    "crossing_sweeps": 6,
+    "placement_iterations": 3,
+    "layout_feedback_iterations": 3,
+    "seed": 20261210
+  },
+  "routing": {
+    "wire_spacing": 1,
+    "ripup_iterations": 4,
+    "search_budget": 24000,
+    "weights": {
+      "length": 1,
+      "bend": 12,
+      "crossing": 30,
+      "congestion": 8,
+      "reverse_direction": 10,
+      "channel_deviation": 6,
+      "low_clearance": 4,
+      "zigzag": 15
+    }
+  }
+}
+```
+
+```bash
+python -m verilog2tc tests/test_alu.v -t full_alu -o out/alu-readable --layout-style readable --layout-debug --routing-debug --export-svg
+python -m verilog2tc tests/test_alu.v -o out/constructive/full_alu -l constructive --debug
+python -m verilog2tc tests/test_counter_fsm.v -o out/topology/counter_fsm -l topology --debug
+python -m unittest discover -s tests -p test_layout.py
+```
+
+调试文件默认放在产物旁的 `layout_debug/`，也可用 `--debug-dir` 指定目录。
+
+| 文件 | 内容 |
+| --- | --- |
+| `structure_graph.json` | 带引脚角色、网名、位宽、RTL 来源、实例路径和结构候选的语义超图 |
+| `structure_tree.json` | 冲突消解后的递归布局结构树，每个真实元件只属于一个叶节点 |
+| `placement_constraints.json` | 结构约束、边界端口、相对坐标、等距约束、动态间距和布线通道预留 |
+| `semantic_layout.svg` | 带功能区域、重复结构、数据/控制/反馈通路和总线主干标记的架构预览 |
+| `stage_structure.svg` | 结构识别与最终结构树区域预览 |
+| `stage_floorplan.svg` | 未压实的连接驱动 Macro 布局 |
+| `stage_compact.svg` | 结构保持压实后的布局 |
+| `stage_routed.svg` | 完整布线结果 |
+| `layout.json` | 元件坐标、实例路径、候选布局及评分 |
+| `routing.json` | 轨道、主干、引脚、网名和实际走线 |
+| `preview.svg` | 从最终二进制回读的元件、引脚和走线预览 |
+| `schematic_layout.svg` | Constructive 回读预览，叠加端口边界、功能区域、预留通道和实际主干 |
+| `layout_metrics.json` | 线长、转弯、交叉、面积及其它可读性指标 |
+| `area_report.json` | 元件占位、布线单元、包围盒空白和区域空白估计；区域估计不可相加 |
+| `placement_decisions.json` | 构造式布局中每个元件的位置来源、候选数、旋转和局部布线代价 |
+| `constructive_trace.json` | Anchor、Beam 扩展、完成状态和受控空间恢复记录 |
+| `topology_trace.json` | 网络分组、骨架创建/延伸/移线、局部策略、骨架驱动元件数和独立完成状态 |
+| `skeletons.json` | 最终真实布线对应的骨架主干、分支、接入点、结点和占用信息 |
+| `stage_netlist.svg` | 网表与结构识别阶段 |
+| `stage_key_nets.svg` | 被选为空间组织对象的共享网络 |
+| `stage_initial_skeletons.svg` | 消费者落位前创建的初始骨架 |
+| `stage_skeleton_candidates.svg` | 由骨架接入点生成的元件候选 |
+| `stage_functional_fill.svg` | 按连接关系逐步填充的局部功能单元 |
+| `stage_skeleton_adjustments.svg` | 因实际接入需求发生的延伸或移线 |
+| `validation.json` | 验证结果和被淘汰候选的错误 |
+| `wide_vector_report.json` | 最大逻辑/物理宽度、动态选择、MUX 数、树深和未支持操作 |
+| `yosys.json` | 本次实际使用的 Yosys word-level JSON，用于复现宽向量 Cell 语义 |
+
+结构识别、相对布局、实测结果和验收方式见 [语义布局实现](docs/semantic-layout.md)；阶段计划见 [语义布局计划](docs/superpowers/plans/2026-12-10-semantic-layout.md)。旧布局基准和实测边界见 [布局布线重构报告](docs/layout-routing.md)。
+
+
+### 拓扑保持型紧凑化
+
+`compact-topology` 从同一个 Constructive 网表和布线结果生成五个阶段的 v16 电路。它会试放选择索引器，压缩可证明安全的通道条带，求解物理坐标约束，再对交叉热点做边界内重布线。每个阶段都导出回读预览和空间利用率报告，并执行 DRC、LVS 及 Icarus 对照。
+
+```powershell
+python -m verilog2tc compact-topology tests/wide_vector_alu.v -t ALU -o out/topology_compaction/alu
+```
+
+使用新的输出目录运行。对照指标位于 `comparison.json`，候选接受与回滚原因位于 `compaction_trace.json`。
+
+### 布局质量验收
+
+阶段 1 的 [布局质量观测器](docs/layout-quality-observatory.md) 从最终回读
+`circuit.data` 生成 semantic、topology、topology + 局部几何、topology +
+二维压实四种结果，以及同尺度对照 SVG、局部问题图、SpacingPlan 空间图、
+骨架最终保留记录和回退状态。
+
+```powershell
+py -3.14 tools/layout_quality_observatory.py --case chain --spacing-comparison
+py -3.14 tools/layout_quality_observatory.py --case alu --case counter --verify
+```
+
+拓扑模式会从已识别结构生成初始候选：Chain 使用真实引脚生长，Fork 生成
+单侧/双侧/网格分支，Join/MUX 按识别层级生成树，Repeat/Carry/Register 使用
+结构共享几何变量；同一 `scope_id` 的间距扩张/回收会同步作用于整组结构，
+不会分别破坏重复节距。选择结果、被拒绝候选及几何变量作用域会写入
+`topology_trace.json`。阶段 2 实测与取舍见
+[拓扑模式验收](docs/topology-pattern-stage2-validation.md)。
+
+## 选择导出目标与模块层次
+
+`--target` 决定游戏中的顶层类型，`--hierarchy` 决定是否保留 RTL 子模块。省略两者时继续生成单个平面工坊元件。
+
+| 目标 | 层次 | 输出 |
+|---|---|---|
+| `foundry` | `flat` | 一个带外部引脚的工坊元件，内部展开全部逻辑 |
+| `architecture` | `flat` | 一张独立架构板，直接摆放全部原生元件，不依赖子元件 |
+| `foundry` | `preserve` | 一个顶层工坊元件和所需的子元件定义 |
+| `architecture` | `preserve` | 一张独立架构板和它引用的工坊子元件定义 |
+
+```powershell
+py -3.14 -m verilog2tc examples/rv32i.v -t rv32i --target architecture --hierarchy flat -o out/cpu-board --debug
+py -3.14 -m verilog2tc examples/rv32i_hierarchical.v -t rv32i_alu --target foundry --hierarchy flat -o out/alu-component --verify
+py -3.14 -m verilog2tc design.v -t top --target architecture --hierarchy preserve -o out/board-package
+py -3.14 -m verilog2tc design.v -t top --target foundry --hierarchy preserve -o out/component-package
+```
+
+层次包名由顶层模块名自动生成，字母、数字、下划线和连字符以外的连续字符会替换为下划线。`--organization` 只影响布局空间组织。
+
+Architecture 使用单比特按钮、多比特常量和输出探针。平面导出按真实器件引脚位置对齐已有接线。多比特输入常量初始为 0，测试时需要手动设置。隐式全局时钟仍由游戏驱动。`--verify` 从 v16 回读接线，将输入测试器件作为可施加激励的逻辑端口，与 RTL 比较。该检查不模拟手动操作。
+
+平面导出接受文件名或目录，默认使用 auto。保留层次时请指定新目录，支持 semantic（默认）和 constructive。子模块以工坊元件符号布局，相同定义复用元件 ID。包内的 `hierarchy.json` 记录顶层和各子元件文件路径、实例、引脚、布局与实际画布。
+
+产品阶段 5 进一步把综合后保留的 `instance_paths` 转为递归模块作用域。normal/thorough
+的 `auto/channels` 会加入 `hierarchical-regions` 候选，并把模块作为整体参与
+Macro 反馈；fast 档跳过。`--debug` 写出 `hierarchy_scopes.json`。该候选仍需通过
+结构、DRC、LVS、回读和画布检查，不会绕过质量比较。详见
+[递归 Macro 与层次化布局](docs/roadmap-phase5-hierarchical-macros.md)。
+
+产品阶段 6 为层次搜索增加单次运行内的模块模板缓存：balanced 与 connectivity
+共享已验证模块内部布局，normal 大型电路只搜索 balanced，thorough 才同时搜索两种
+父级策略；重复 slots 会保留尝试记录但跳过重复路由。失败报告区分预算耗尽、质量
+保护和普通无合法候选。详见
+[搜索性能与自适应预算](docs/roadmap-phase6-adaptive-budget.md)。
+
+## 导入 Turing Complete
+
+平面导出只需将生成的 `circuit.data` 放入相应存档目录。以下为 Windows 路径示例。
+
+| 类型 | 存档内路径 |
+|---|---|
+| 工坊元件 | `%APPDATA%/Turing Complete/schematics/foundry/verilog2tc/<元件名>/circuit.data` |
+| 独立架构板 | `%APPDATA%/Turing Complete/schematics/architecture/verilog2tc/<板名>/circuit.data` |
+
+保留层次的包需要将整个 `schematics/` 合并到存档的同名目录，保留所有引用的工坊定义。安装同名顶层的多个版本时，请使用不同的顶层模块名以区分包名和元件 ID。
+
+转换器输出游戏原生 v16 格式，包括 64 位元件成本字段和 16 位导线段编码。仅工坊自定义元件带外观区块。如果手上的文件由旧版转换器生成，请重新编译后再导入。
+
+## 在 Verilog 中显式调用图灵完备专属原语（可选）
+
+除了标准 Verilog 语法外，还可以直接例化以下内置黑盒模块（编译器和 `--verify` 仿真器均已内置）：
+- `tc_clz #(.W(32)) u (.a(x), .y(lz));`
+- `tc_ctz #(.W(32)) u (.a(x), .y(tz));`
+- `tc_rol #(.W(32), .SW(8)) u (.a(x), .sh(s), .y(r));`
+- `tc_ror #(.W(32), .SW(8)) u (.a(x), .sh(s), .y(r));`
+- `tc_counter #(.W(16)) u (.clk(clk), .load_en(ld), .load_val(v), .q(q));`
+- `tc_switch #(.W(32)) u (.en(en), .a(x), .y(y));`

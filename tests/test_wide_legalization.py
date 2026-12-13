@@ -1,0 +1,202 @@
+import json
+from pathlib import Path
+import random
+import tempfile
+import unittest
+
+from verilog2tc.cli import compile_verilog_to_tc
+from verilog2tc.tc_binary import parse_circuit_v16
+from verilog2tc.tc_hierarchical import export_hierarchy
+from verilog2tc.tc_ir import TCNetlist
+from verilog2tc.tc_wide import SignalSegment, WideValue, materialize_range
+from verilog2tc.tech_map import map_yosys_to_tc
+from verilog2tc.yosys_frontend import run_yosys_to_json
+
+
+def map_hdl(source):
+    with tempfile.TemporaryDirectory() as directory:
+        rtl = Path(directory) / "top.v"
+        rtl.write_text(source, encoding="ascii")
+        design, top = run_yosys_to_json([str(rtl)], "top")
+    return map_yosys_to_tc(design, top)[0]
+
+
+class WideLegalizationTests(unittest.TestCase):
+    def test_carries_and_borrows_cross_every_physical_boundary(self):
+        rng = random.Random(17)
+        for width in (65, 96, 127, 128, 129, 256, 512):
+            with self.subTest(width=width):
+                graph = map_hdl(f"""
+                    module top(input [{width-1}:0] a, b,
+                               output [{width-1}:0] sum, diff);
+                       assign sum = a + b;
+                       assign diff = a - b;
+                    endmodule
+                """)
+                mask = (1 << width) - 1
+                pairs = [(0, 0), (mask, mask), (mask, 1), (0, 1), (1 << 64, 1)]
+                pairs += [(rng.getrandbits(width), rng.getrandbits(width)) for _ in range(20)]
+                for a, b in pairs:
+                    self.assertEqual(graph.step_logical({"a": a, "b": b})[0],
+                                     {"sum": (a + b) & mask, "diff": (a - b) & mask})
+                self.assertEqual(graph.validate_physical_widths()["maximum_physical_width"], 64)
+
+    def test_mixed_signed_widths_and_extended_result_round_trip(self):
+        rtl = """module top(input signed [64:0] a, input signed [7:0] b,
+                            output signed [65:0] y);
+                     assign y = a - b;
+                 endmodule"""
+        graph = map_hdl(rtl)
+        self.assertEqual(graph.step_logical({"a": 1 << 64, "b": 127})[0]["y"],
+                         (-(1 << 64) - 127) % (1 << 66))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "top.v"
+            source.write_text(rtl, encoding="ascii")
+            stats = compile_verilog_to_tc([str(source)], str(Path(directory) / "output"),
+                                         verify=True, cycles=24, verbose=False)
+        self.assertEqual(stats["verification"]["cycles_verified"], 24)
+
+    def test_register_chunks_share_reset_enable_and_clock(self):
+        graph = map_hdl("""
+            module top(input clk, rst, en, input [128:0] d, output reg [128:0] q);
+                always @(posedge clk) if (rst) q <= 129'h100000000000000000000000000000001;
+                else if (en) q <= d;
+            endmodule
+        """)
+        state = {}
+        reset = (1 << 128) | 1
+        payload = (1 << 120) | 0x1212
+        for rst, en, d, expected in [(1, 0, 5, 0), (0, 0, 9, reset),
+                                      (0, 1, payload, reset), (0, 0, 9, payload)]:
+            output, state, _ = graph.step_logical({"rst": rst, "en": en, "d": d}, state)
+            self.assertEqual(output["q"], expected)
+        bank, = graph.chunk_lowerings.values()
+        self.assertEqual([piece.offset for piece in bank.chunks], [0, 64, 128])
+        self.assertEqual(len({piece.control_in for piece in bank.chunks}), 1)
+
+    def test_wide_barrel_shifts_across_word_boundaries_and_saturate(self):
+        width = 128
+        graph = map_hdl("""
+            module top(input signed [127:0] a, input [69:0] s,
+                       output [127:0] l, r, ar);
+                assign l = a << s;
+                assign r = a >> s;
+                assign ar = a >>> s;
+            endmodule
+        """)
+        value = (1 << 127) | (1 << 64) | 3
+        mask = (1 << width) - 1
+        for s in (0, 1, 63, 64, 65, 127, 128, 129, 1 << 68):
+            result, _, _ = graph.step_logical({"a": value, "s": s})
+            self.assertEqual(result, {
+                "l": (value << s) & mask if s < width else 0,
+                "r": value >> s if s < width else 0,
+                "ar": ((value - (1 << width)) >> min(s, width)) & mask,
+            })
+
+    def test_foundry_parent_connects_chunks_to_real_child_pin_offsets(self):
+        rtl = """
+            module child(input [128:0] a, output [128:0] y);
+                assign y = {a[127:0], a[128]};
+            endmodule
+            module top(input [128:0] a, output [128:0] y);
+                child inst(a, y);
+            endmodule
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "top.v"
+            source.write_text(rtl, encoding="ascii")
+            design, top = run_yosys_to_json([str(source)], "top", flatten=False)
+            output = Path(directory) / "result"
+            result = export_hierarchy(design, top, output, "wide")
+            manifest = json.loads((output / "hierarchy.json").read_text())
+            child = manifest["definitions"]["child"]
+            self.assertEqual([(p[1], p[2]) for p in child["port_bundles"]["a"]["chunks"]],
+                             [(0, 64), (64, 64), (128, 1)])
+            public = child["ports"]
+            self.assertEqual(len({tuple(p["offset"]) for p in public}), 6)
+            board = parse_circuit_v16(str(result.top_path))
+            self.assertEqual(sum(c["kind"] == "custom" for c in board["components"]), 1)
+            a = (1 << 128) | (1 << 67) | 6
+            self.assertEqual(result.graph.step_logical({"a": a})[0], {"y": (1 << 68) | 13})
+
+    def test_sign_fill_stays_virtual_and_materializes_once_per_slice(self):
+        graph = TCNetlist(optimize=True)
+        signal = graph.cc_input(1, "sign")
+        value = WideValue(1, (SignalSegment(signal, 0, 1),)).sign_extend(256)
+        self.assertEqual(len(value.segments), 1)
+        self.assertEqual(len(graph.nodes), 1)
+        cache = {}
+        part = materialize_range(graph, value, 41, 64, cache=cache)
+        self.assertEqual(materialize_range(graph, value, 128, 64, cache=cache), part)
+        graph.cc_output(part, 64, "out")
+        self.assertEqual(graph.step({"sign": 1})[0]["out"], (1 << 64) - 1)
+        self.assertEqual(graph.step({"sign": 0})[0]["out"], 0)
+
+    def test_signed_dynamic_shiftx_preserves_defined_bits_on_both_edges(self):
+        a = list(range(2, 132))
+        amount = list(range(132, 142))
+        output = list(range(142, 222))
+        design = {"modules": {"top": {
+            "ports": {"a": {"direction": "input", "bits": a},
+                      "amount": {"direction": "input", "bits": amount},
+                      "y": {"direction": "output", "bits": output}},
+            "cells": {"window": {"type": "$shiftx", "parameters": {"B_SIGNED": 1},
+                                  "connections": {"A": a, "B": amount, "Y": output}}},
+        }}}
+        graph, _ = map_yosys_to_tc(design, "top")
+        value = (1 << 129) | (1 << 64) | 5
+        for offset in (-512, -81, -79, -64, -1, 0, 63, 64, 127, 129, 130, 511):
+            expected = ((value << -offset) if offset < 0 else (value >> offset)) & ((1 << 80) - 1)
+            self.assertEqual(graph.step_logical({"a": value, "amount": offset % 1024})[0]["y"], expected)
+
+    def test_wide_comparison_uses_low_words_only_when_higher_words_match(self):
+        graph = map_hdl("""
+            module top(input signed [255:0] a, b, output lt, signed_lt);
+                assign lt = $unsigned(a) < $unsigned(b);
+                assign signed_lt = a < b;
+            endmodule
+        """)
+        mask = (1 << 256) - 1
+        for a, b in ((0, 1), (1, 0), (7, 7), (1 << 64, 1), (1, 1 << 64),
+                     (1 << 255, 0), ((1 << 255) | 5, (1 << 255) | 7), (mask, 0)):
+            want_signed = (a ^ (1 << 255)) < (b ^ (1 << 255))
+            self.assertEqual(graph.step_logical({"a": a, "b": b})[0],
+                             {"lt": int(a < b), "signed_lt": int(want_signed)})
+
+    def test_signed_source_is_extended_before_a_wider_logical_right_shift(self):
+        graph = map_hdl("""
+            module top(input signed [64:0] a, input [7:0] s, output [127:0] y);
+                assign y = a >> s;
+            endmodule
+        """)
+        self.assertEqual(graph.step_logical({"a": (1 << 65) - 1, "s": 1})[0],
+                         {"y": (1 << 127) - 1})
+
+    def test_binary_mux_with_wide_arms_and_a_fixed_selector_bit(self):
+        ports = {name: {"direction": "input", "bits": list(range(2 + 129*i, 2 + 129*(i+1)))}
+                 for i, name in enumerate(("a", "b", "c", "d"))}
+        ports["s"] = {"direction": "input", "bits": [518]}
+        ports["y"] = {"direction": "output", "bits": list(range(519, 648))}
+        cell = {
+            "type": "$bmux", "parameters": {"WIDTH": 129, "S_WIDTH": 2},
+            "connections": {"A": sum((ports[name]["bits"] for name in "abcd"), []),
+                            "S": ["1", 518], "Y": ports["y"]["bits"]},
+        }
+        graph, _ = map_yosys_to_tc({"modules": {"top": {"ports": ports, "cells": {"s": cell}}}}, "top")
+        inputs = {"a": 0, "b": (1 << 128) | 3, "c": 7, "d": (1 << 71) | 9}
+        self.assertEqual(graph.step_logical({**inputs, "s": 0})[0]["y"], inputs["b"])
+        self.assertEqual(graph.step_logical({**inputs, "s": 1})[0]["y"], inputs["d"])
+
+    def test_hidden_nonzero_initial_state_reports_unsupported_semantics(self):
+        q = list(range(3, 132))
+        design = {"modules": {"top": {
+            "ports": {"clk": {"direction": "input", "bits": [2]},
+                      "q": {"direction": "output", "bits": q}},
+            "netnames": {"$hidden": {"bits": q, "hide_name": 1,
+                                     "attributes": {"init": "1" + "0"*128}}},
+            "cells": {"state": {"type": "$dff", "connections": {
+                "CLK": [2], "D": ["0"]*129, "Q": q}}},
+        }}}
+        with self.assertRaisesRegex(ValueError, "nonzero register initialization"):
+            map_yosys_to_tc(design, "top")

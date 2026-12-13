@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "verilog2tc"
+version = "0.4.0"
+description = "Compile Verilog RTL into Turing Complete v16 custom components with native TC word primitives, A* 0-DRC routing, and cycle-accurate equivalence verification."
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+verilog2tc = "verilog2tc.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["verilog2tc*"]

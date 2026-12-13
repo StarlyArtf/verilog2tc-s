@@ -1,0 +1,13 @@
+# verilog2tc-s 0.3.0
+#
+# Python requirement: >= 3.10 (declared in pyproject.toml).
+# This project uses only the Python standard library, so there are no
+# third-party Python packages to install from this file.
+#
+# Required external command-line tool:
+# - yosys: RTL elaboration for all compilation workflows.
+#   Repository: https://github.com/YosysHQ/yosys
+#
+# Verification-only external command-line tools:
+# - iverilog and vvp: used by --verify and other reference-simulation checks.
+#   Repository: https://github.com/steveicarus/iverilog
