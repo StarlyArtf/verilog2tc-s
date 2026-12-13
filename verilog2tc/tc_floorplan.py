@@ -431,6 +431,21 @@ def plan(graph, recognition: Recognition, config: LayoutConfig, *, orientation="
     previous_chunk_row = {}
     for kind, x, direction in (("cc_input", x0-1, -1), ("cc_output", x1+1, 1)):
         ports = [n["id"] for n in graph.nodes if n["kind"] == kind]
+        # A wide design can have more ports than core rows. Wrap excess
+        # singles onto the top/bottom edge instead of stacking hidden columns.
+        if (config.canvas_target == "foundry" and orientation == "wide"
+                and not ordered_chunks and core):
+            columns = sorted({u for u, _ in occupied if x0 <= u <= x1},
+                             reverse=kind == "cc_output")
+            capacity = len({v for _, v in occupied if y0 <= v <= y1})
+            overflow = max(0, len(ports) - capacity)
+            edge = ((u, v) for v in (y0-1, y1+1) for u in columns
+                    if (u, v) not in occupied)
+            for node, point in zip(ports[capacity:], edge):
+                result.slots[node] = point
+                occupied.add(point)
+            if overflow:
+                ports = [node for node in ports if node not in result.slots]
         for node in ports:
             if kind == "cc_output":
                 relatives = [graph.nodes[node]["inputs"][0]]
@@ -449,16 +464,15 @@ def plan(graph, recognition: Recognition, config: LayoutConfig, *, orientation="
                 occupied.add((x, row))
                 previous_chunk_row[bundle] = row
                 continue
-            candidates = []
-            for distance in range(len(graph.nodes) + 1):
-                if distance == 0:
-                    rows = (preferred,)
-                else:
-                    rows = (preferred-distance, preferred+distance)
-                for rank in range(len(ports) + 1):
-                    candidates.extend((x + direction*rank, y) for y in rows)
-            position = next((point for point in candidates if point not in occupied),
-                            (x, preferred))
+            # Foundry ports sharing a preferred row must not hide each
+            # other behind multiple columns. Pick the closest free edge row.
+            ranks = 1 if config.canvas_target == "foundry" else len(ports) + 1
+            candidates = ((x + direction*rank, row)
+                          for distance in range(len(graph.nodes) + 1)
+                          for rank in range(ranks)
+                          for row in ((preferred-distance, preferred+distance)
+                                      if distance else (preferred,)))
+            position = next(point for point in candidates if point not in occupied)
             result.slots[node] = position
             occupied.add(position)
     if len(set(result.slots.values())) != len(graph.nodes):

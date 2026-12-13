@@ -671,6 +671,9 @@ def _build_bridge_plan(
             actual["components"], actual["wires"], shapes=actual_shapes,
             target=canvas_target,
         )
+        if canvas_target == "foundry":
+            from .tc_pin_map import check_pin_access
+            check_pin_access(actual["components"], actual_shapes)
         if _has_combinational_cycle(
             actual["components"], actual_shapes, actual["wires"],
         ):
@@ -704,6 +707,9 @@ def _build_bridge_plan(
                 actual["components"], actual["wires"], shapes=actual_shapes,
                 target=canvas_target,
             )
+            if canvas_target == "foundry":
+                from .tc_pin_map import check_pin_access
+                check_pin_access(actual["components"], actual_shapes)
             if _has_combinational_cycle(
                 actual["components"], actual_shapes, actual["wires"],
             ):
@@ -1084,6 +1090,9 @@ def render_module(
     shapes = [_shape(c, chips) for c in decoded_components]
     geometry = check_geometry(decoded_components, actual["wires"], shapes=shapes)
     check_canvas(decoded_components, actual["wires"], shapes=shapes, target=canvas_target)
+    if not architecture:
+        from .tc_pin_map import check_pin_access
+        check_pin_access(decoded_components, shapes)
     if layout_mode == "constructive" and not architecture:
         check_port_boundaries(decoded_components, shapes)
     point_net = {p: i for i, n in enumerate(geometry.nets) for p in n["endpoints"]}

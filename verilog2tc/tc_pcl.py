@@ -1,13 +1,15 @@
 """Producer-Consumer Layout (PCL).
 
 Plan producer outputs and their consumer taps before placing component bodies.
-Products with several consumers get shared trunks; local taps form branches.
+Each product chooses direct, local/global trunk, hierarchical tree, or feedback
+transport from estimated routing cost rather than fanout alone.
 """
 from collections import Counter, defaultdict
-from math import isqrt
+from math import isqrt, sqrt
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from statistics import median
+import time
 
 from .tc_channels import Tracks
 from .tc_geometry import footprint, transform
@@ -39,6 +41,720 @@ class Plan:
     demand: dict
     pressure: Counter
     connected: bool = False
+    transports: dict | None = None
+    transport_stats: dict | None = None
+
+
+@dataclass(frozen=True)
+class TransportChoice:
+    kind: str
+    estimated_cost: float
+    trunk_rank: int | None
+    trunk: tuple[int, int] | None
+    clusters: int
+    candidates: tuple
+    segments: tuple = ()
+    incremental_crossings: int = 0
+    crossing_pairs: int = 0
+    self_cost: float = 0
+    cross_cost: float = 0
+
+
+RANK_PITCH = 8
+
+
+def _l_segments(start, end):
+    sx, sy = start
+    ex, ey = end
+    if sx == ex or sy == ey:
+        return () if start == end else ((sx, sy, ex, ey),)
+    first = (sx, sy, ex, sy)
+    second = (ex, sy, ex, ey)
+    return tuple(segment for segment in (first, second)
+                 if segment[0] != segment[2] or segment[1] != segment[3])
+
+
+def _trunk_segments(driver, sinks, rank):
+    tx = rank * RANK_PITCH + RANK_PITCH // 2
+    ys = [driver[1], *(sink[1] for sink in sinks)]
+    segments = list(_l_segments(driver, (tx, driver[1])))
+    if max(ys) > min(ys):
+        segments.append((tx, min(ys), tx, max(ys)))
+    for sink in sinks:
+        segments.extend(_l_segments((tx, sink[1]), (sink[0] * RANK_PITCH, sink[1])))
+    return tuple(segments)
+
+
+def _tree_segments(driver, clusters):
+    centers = [
+        (round(median(sink[0] for sink in cluster)) * RANK_PITCH,
+         round(median(sink[1] for sink in cluster)))
+        for cluster in clusters
+    ]
+    segments = []
+    for center, cluster in zip(centers, clusters):
+        segments.extend(_l_segments(driver, center))
+        for sink in cluster:
+            segments.extend(_l_segments(center, (sink[0] * RANK_PITCH, sink[1])))
+    return tuple(segments)
+
+
+def _segment_intersection(first, second):
+    ax1, ay1, ax2, ay2 = first
+    bx1, by1, bx2, by2 = second
+    a_horizontal = ay1 == ay2
+    b_horizontal = by1 == by2
+    if a_horizontal == b_horizontal:
+        return None
+    if not a_horizontal:
+        first, second = second, first
+        ax1, ay1, ax2, ay2 = first
+        bx1, by1, bx2, by2 = second
+    if (min(ax1, ax2) <= bx1 <= max(ax1, ax2)
+            and min(by1, by2) <= ay1 <= max(by1, by2)):
+        return bx1, ay1
+    return None
+
+
+def _segments_cross(first, second):
+    return _segment_intersection(first, second) is not None
+
+
+def _normalize_segments(segments):
+    """Remove empty/duplicate geometry and merge collinear intervals."""
+    groups = defaultdict(list)
+    for x1, y1, x2, y2 in segments:
+        if (x1, y1) == (x2, y2):
+            continue
+        if y1 == y2:
+            groups[("h", y1)].append(tuple(sorted((x1, x2))))
+        elif x1 == x2:
+            groups[("v", x1)].append(tuple(sorted((y1, y2))))
+        else:
+            raise ValueError("Virtual PCL segment is not orthogonal")
+    result = []
+    for (axis, fixed), intervals in groups.items():
+        merged = []
+        for low, high in sorted(set(intervals)):
+            if merged and low <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+            else:
+                merged.append((low, high))
+        for low, high in merged:
+            result.append(((low, fixed, high, fixed) if axis == "h"
+                           else (fixed, low, fixed, high)))
+    return tuple(result)
+
+
+def _pair_intersections(segments, occupied):
+    points = defaultdict(set)
+    for segment in segments:
+        for owner, other in occupied:
+            point = _segment_intersection(segment, other)
+            if point is not None:
+                points[owner].add(point)
+    return {owner: len(owner_points) for owner, owner_points in points.items()}
+
+
+def _cross_penalty(intersections):
+    return sum(sqrt(count) for count in intersections.values())
+
+
+def _consumer_clusters(sinks, gap):
+    """Group nearby consumer pins without assuming uniform fanout."""
+    ordered = sorted(sinks, key=lambda item: (item[1], item[0], item[2]))
+    clusters = []
+    for sink in ordered:
+        if not clusters:
+            clusters.append([sink])
+            continue
+        previous = clusters[-1][-1]
+        if abs(sink[1] - previous[1]) > max(12, 2 * gap) or abs(sink[0] - previous[0]) > 2:
+            clusters.append([sink])
+        else:
+            clusters[-1].append(sink)
+    return tuple(tuple(cluster) for cluster in clusters)
+
+
+def _trunk_cost(driver, sinks, rank, demand, feedback_penalty=0):
+    ys = [driver[1], *(sink[1] for sink in sinks)]
+    span = max(ys) - min(ys)
+    lateral = abs(driver[0] - rank) + sum(abs(sink[0] - rank) for sink in sinks)
+    load = sum(demand.get(cut, 0) for cut in {driver[0], *(sink[0] for sink in sinks)})
+    return span + lateral + 0.05 * load + feedback_penalty
+
+
+def _tree_cost(driver, clusters):
+    centers = [
+        (round(median(sink[0] for sink in cluster)),
+         round(median(sink[1] for sink in cluster)))
+        for cluster in clusters
+    ]
+    hub = min(centers, key=lambda point: (
+        abs(driver[0] - point[0]) + abs(driver[1] - point[1]), point,
+    ))
+    cost = abs(driver[0] - hub[0]) + abs(driver[1] - hub[1])
+    for center, cluster in zip(centers, clusters):
+        cost += abs(center[0] - hub[0]) + abs(center[1] - hub[1])
+        cost += sum(
+            0.5 * abs(sink[0] - center[0]) + abs(sink[1] - center[1])
+            for sink in cluster
+        )
+        cost += 0.75 * len(cluster)
+    return cost
+
+
+def _choose_transport(product, plan, y, gap, occupied=(), crossing_weight=30):
+    driver = (plan.rank[product.driver], y[product.driver] + product.outlet)
+    sinks = tuple(
+        (plan.rank[node], y[node] + offset, back)
+        for node, offset, back in product.taps
+    )
+    order = ("direct", "local_trunk", "global_trunk", "hierarchical_tree", "feedback_loop")
+    costs = dict.fromkeys(order)
+    trunks = {}
+    preferred_ranks = {}
+    clusters = _consumer_clusters(sinks, gap)
+    feedback = [sink for sink in sinks if sink[2]]
+    forward = [sink for sink in sinks if not sink[2]]
+    forward_ranks = [sink[0] for sink in forward] or [sink[0] for sink in sinks]
+    forward_reference = min(forward_ranks)
+    back_span = (max(abs(sink[0] - forward_reference) for sink in feedback)
+                 if feedback else 0)
+    feedback_penalty = max(0, back_span - 2) * 0.45
+    available_ranks = set(plan.rank.values())
+
+    def previous_rank(rank):
+        earlier = [other for other in available_ranks if other < rank]
+        return max(earlier) if earlier else rank
+
+    if len(sinks) == 1:
+        sink = sinks[0]
+        costs["direct"] = abs(driver[0] - sink[0]) + abs(driver[1] - sink[1])
+
+    if len(sinks) >= 2:
+        ranks = [sink[0] for sink in sinks]
+        ys = [sink[1] for sink in sinks]
+        forward_ranks = [sink[0] for sink in forward] or ranks
+        local_rank = min(forward_ranks)
+        local_span = max(ys) - min(ys)
+        if len(clusters) == 1 and local_span <= max(24, 5 * gap):
+            costs["local_trunk"] = _trunk_cost(
+                driver, sinks, local_rank, plan.demand, feedback_penalty,
+            ) + 1
+            trunks["local_trunk"] = (driver[0], previous_rank(min(forward_ranks)))
+        preferred_ranks["local_trunk"] = local_rank
+
+        global_rank = min(
+            set(forward_ranks),
+            key=lambda rank: _trunk_cost(
+                driver, sinks, rank, plan.demand, feedback_penalty,
+            ),
+        )
+        costs["global_trunk"] = _trunk_cost(
+            driver, sinks, global_rank, plan.demand, feedback_penalty,
+        ) + 2
+        trunks["global_trunk"] = (driver[0], global_rank)
+        preferred_ranks["global_trunk"] = global_rank
+
+        if len(clusters) >= 2 and len(sinks) >= 4:
+            costs["hierarchical_tree"] = _tree_cost(driver, clusters) + 2
+
+        all_feedback = feedback and not forward
+        if feedback and (all_feedback or back_span >= 3):
+            if all_feedback:
+                earlier = [rank for rank in set(plan.rank.values()) if rank < min(ranks)]
+                feedback_rank = max(earlier) if earlier else min(ranks)
+            else:
+                feedback_rank = min(forward_ranks)
+            feedback_cost = _trunk_cost(
+                driver, sinks, feedback_rank, plan.demand,
+            )
+            costs["feedback_loop"] = (
+                0.75 * feedback_cost if all_feedback
+                else feedback_cost + 0.25 * back_span + 1
+            )
+            trunks["feedback_loop"] = (
+                feedback_rank, previous_rank(min(ranks)),
+            )
+            preferred_ranks["feedback_loop"] = feedback_rank
+
+    candidate_segments = {}
+    candidate_intersections = {}
+    candidate_crossings = {}
+    if costs["direct"] is not None:
+        candidate_segments["direct"] = _l_segments(
+            driver, (sinks[0][0] * RANK_PITCH, sinks[0][1]),
+        )
+    for kind in ("local_trunk", "global_trunk", "feedback_loop"):
+        if costs[kind] is not None:
+            candidate_segments[kind] = _trunk_segments(
+                driver, sinks, preferred_ranks[kind],
+            )
+    if costs["hierarchical_tree"] is not None:
+        candidate_segments["hierarchical_tree"] = _tree_segments(driver, clusters)
+    self_costs = dict(costs)
+    for kind, segments in candidate_segments.items():
+        candidate_segments[kind] = _normalize_segments(segments)
+        intersections = _pair_intersections(
+            candidate_segments[kind], occupied,
+        )
+        candidate_intersections[kind] = intersections
+        candidate_crossings[kind] = sum(intersections.values())
+        costs[kind] += crossing_weight * _cross_penalty(intersections)
+
+    candidates = tuple((kind, costs[kind]) for kind in order)
+    valid = [(cost, index, kind) for index, (kind, cost) in enumerate(candidates)
+             if cost is not None]
+    if not valid:
+        raise RuntimeError(f"PCL found no transport for product {product.source}")
+    cost, _, kind = min(valid)
+    intersections = candidate_intersections.get(kind, {})
+    return TransportChoice(
+        kind, round(cost, 6), trunks.get(kind, (None, None))[0],
+        trunks.get(kind), len(clusters), candidates,
+        candidate_segments.get(kind, ()), candidate_crossings.get(kind, 0),
+        len(intersections), round(self_costs.get(kind, 0), 6),
+        round(crossing_weight * _cross_penalty(intersections), 6),
+    )
+
+
+def _select_transports(plan, y, gap, crossing_weight=30, max_rounds=3):
+    started = time.perf_counter()
+
+    def priority(product):
+        projections = [y[product.driver] + product.outlet]
+        projections.extend(y[node] + offset for node, offset, _ in product.taps)
+        return -len(product.taps), -(max(projections) - min(projections)), product.source
+
+    def pair_key(first, second):
+        return tuple(sorted((first, second)))
+
+    ordered = sorted(plan.products, key=priority)
+    occupied = []
+    choices = {}
+    pair_counts = defaultdict(int)
+
+    def record_pairs(source, segments):
+        intersections = _pair_intersections(segments, occupied)
+        for owner, count in intersections.items():
+            pair_counts[pair_key(source, owner)] += count
+        return intersections
+
+    def global_cost():
+        return (sum(choice.self_cost for choice in choices.values())
+                + crossing_weight * sum(sqrt(count) for count in pair_counts.values()))
+
+    for product in ordered:
+        choice = _choose_transport(
+            product, plan, y, gap, occupied=occupied, crossing_weight=crossing_weight,
+        )
+        choices[product.source] = choice
+        record_pairs(product.source, choice.segments)
+        occupied.extend((product.source, segment) for segment in choice.segments)
+
+    initial_cost = global_cost()
+    rounds = []
+    for _ in range(max_rounds):
+        before = global_cost()
+        changes = 0
+        for product in ordered:
+            source = product.source
+            old = choices[source]
+            own_pairs = {
+                key: count for key, count in pair_counts.items() if source in key
+            }
+            old_cross = crossing_weight * sum(sqrt(count) for count in own_pairs.values())
+            old_total = old.self_cost + old_cross
+            for key in own_pairs:
+                del pair_counts[key]
+            occupied = [entry for entry in occupied if entry[0] != source]
+
+            candidate = _choose_transport(
+                product, plan, y, gap, occupied=occupied,
+                crossing_weight=crossing_weight,
+            )
+            if (candidate.estimated_cost + 1e-9 < old_total
+                    and (candidate.kind != old.kind or candidate.segments != old.segments)):
+                choice = candidate
+                changes += 1
+            else:
+                choice = old
+            choices[source] = choice
+            record_pairs(source, choice.segments)
+            occupied.extend((source, segment) for segment in choice.segments)
+        after = global_cost()
+        rounds.append({
+            "modifications": changes,
+            "global_cost": round(after, 6),
+            "delta": round(after - before, 6),
+        })
+        if not changes:
+            break
+
+    selected = list(choices.values())
+    stats = {
+        "initial_global_cost": round(initial_cost, 6),
+        "global_cost": round(global_cost(), 6),
+        "virtual_crossings": sum(pair_counts.values()),
+        "virtual_crossing_pairs": len(pair_counts),
+        "rounds": rounds,
+        "tree_selected": sum(choice.kind == "hierarchical_tree" for choice in selected),
+        "virtual_seconds": round(time.perf_counter() - started, 6),
+    }
+    return choices, stats
+
+
+def _physical_pin_points(graph, nets, product, positions, rotations):
+    source = graph.nodes[product.source]
+    source_shape = footprint(
+        source["kind"], positions[product.source], rotations[product.source],
+    )
+    if source_shape.output is None:
+        return None, ()
+    sinks = []
+    net = nets[product.source]
+    for sink in net.sinks:
+        shape = footprint(
+            graph.nodes[sink.node]["kind"], positions[sink.node], rotations[sink.node],
+        )
+        sinks.append((shape.inputs[sink.index], sink.node))
+    return source_shape.output, tuple(sinks)
+
+
+def _physical_clusters(sinks, gap):
+    ordered = sorted(sinks, key=lambda item: (item[0][1], item[0][0], item[1]))
+    clusters = []
+    for sink in ordered:
+        if not clusters:
+            clusters.append([sink])
+            continue
+        previous = clusters[-1][-1][0]
+        point = sink[0]
+        if abs(point[1] - previous[1]) > max(12, 2 * gap):
+            clusters.append([sink])
+        else:
+            clusters[-1].append(sink)
+    return tuple(tuple(cluster) for cluster in clusters)
+
+
+def _cluster_center(cluster):
+    return tuple(round(median(p[axis] for p, _ in cluster)) for axis in (0, 1))
+
+
+def configure_trees(router, sources, gap, horizontal=False):
+    """Use the physical prediction's clusters, in unrotated coordinates."""
+    for source in sources:
+        pins = {}
+        for sink in router.nets[source].sinks:
+            point = router.footprints[sink.node].inputs[sink.index]
+            key = (point[1], -point[0]) if horizontal else point
+            pins[key] = point
+        clusters = _physical_clusters([(key, i) for i, key in enumerate(pins)], gap)
+        if len(clusters) < 2:
+            continue
+        groups = []
+        for cluster in clusters:
+            cx, cy = _cluster_center(cluster)
+            ordered = sorted(cluster, key=lambda item: (
+                abs(item[0][0]-cx) + abs(item[0][1]-cy), item[0]))
+            groups.append(tuple(pins[p] for p, _ in ordered))
+        router.cluster_plans[source] = tuple(groups)
+
+
+def shifted_guides(trace, offset):
+    """Move reserved lanes with the logic, preserving disjoint lane intervals."""
+    dx, dy = offset
+    for src, (kind, vertical, coordinate, start, end) in trace["trunk_guides"].items():
+        normal, along = (dx, dy) if vertical else (dy, dx)
+        yield SchematicTrack(src, kind, vertical, coordinate + normal,
+                             start + along, end + along, ())
+
+
+def route_locked(router, trace, offset):
+    """Reuse PCL plans after I/O relocation, dropping obstructed reservations."""
+    started = time.perf_counter()
+    tracks = {}
+    for guide in shifted_guides(trace, offset):
+        cells = [guide.point(i) for i in range(guide.start, guide.end + 1)]
+        if any(p in router.body or p in router.pin_net for p in cells):
+            continue
+        tracks[guide.net] = guide
+        for point in cells:
+            router.reserved.setdefault(point, {})[int(guide.vertical)] = guide.net
+    router.tracks = tracks
+    sources = [p["source"] for p in trace["products"]
+               if p["planned_transport"] == "hierarchical_tree"]
+    configure_trees(router, sources, trace["spacing"]["component_gap"],
+                    trace["direction"] == "down")
+    if not router.route_all(router.options.ripup_iterations, fanout_first=True)[0]:
+        return False
+    router.refine_schematic_routes(2, net_ids=set(router.nets)-set(tracks)-set(router.cluster_plans))
+    trace["pin_lock"] = {"reserved": sorted(tracks),
+                         "blocked": sorted(trace["trunk_guides"].keys() - tracks.keys()),
+                         "seconds": round(time.perf_counter()-started, 6)}
+    record_routes(trace, router)
+    return True
+
+
+def record_routes(trace, router):
+    """Report actual detailed routing, including failed guides and fallbacks."""
+    trace["routed_trunks"] = sorted(router.guided_spans)
+    trace["routed_clusters"] = dict(router.routed_clusters)
+    for item in trace["products"]:
+        net = item["source"]
+        kind = item["planned_transport"]
+        if kind == "hierarchical_tree":
+            if net not in router.routed_clusters:
+                kind = "branch_fallback"
+        elif kind != "direct" and net not in router.guided_spans:
+            kind = "branch_fallback"
+        item["transport_applied"] = kind
+    trace["transport_counts"] = dict(Counter(p["transport_applied"] for p in trace["products"]))
+    stats = trace["transport_prediction"]
+    stats["tree_applied"] = len(router.routed_clusters)
+    stats["routing_diagnostics"] = router.diagnostics()
+
+
+def _physical_segments(choice, driver, sinks, trunk_x, gap):
+    points = [sink[0] for sink in sinks]
+    if choice.kind == "direct":
+        return _normalize_segments(_l_segments(driver, points[0]))
+    if choice.kind == "hierarchical_tree":
+        clusters = _physical_clusters(sinks, gap)
+        centers = [_cluster_center(cluster) for cluster in clusters]
+        segments = []
+        for center, cluster in zip(centers, clusters):
+            segments.extend(_l_segments(driver, center))
+            for point, _ in cluster:
+                segments.extend(_l_segments(center, point))
+        return _normalize_segments(segments)
+
+    if trunk_x is None:
+        trunk_x = round(median(point[0] for point in points))
+    segments = list(_l_segments(driver, (trunk_x, driver[1])))
+    ys = [driver[1], *(point[1] for point in points)]
+    if max(ys) > min(ys):
+        segments.append((trunk_x, min(ys), trunk_x, max(ys)))
+    for point in points:
+        segments.extend(_l_segments((trunk_x, point[1]), point))
+    return _normalize_segments(segments)
+
+
+def _body_cells(graph, positions, rotations):
+    bodies = {}
+    for node, shape in enumerate(
+        footprint(item["kind"], positions[item["id"]], rotations[item["id"]])
+        for item in graph.nodes
+    ):
+        for point in shape.body:
+            bodies[point] = node
+    return bodies
+
+
+def _segment_obstacles(segments, bodies):
+    owners = set()
+    for x1, y1, x2, y2 in segments:
+        if y1 == y2:
+            for x in range(min(x1, x2) + 1, max(x1, x2)):
+                owner = bodies.get((x, y1))
+                if owner is not None:
+                    owners.add(owner)
+        else:
+            for y in range(min(y1, y2) + 1, max(y1, y2)):
+                owner = bodies.get((x1, y))
+                if owner is not None:
+                    owners.add(owner)
+    return len(owners)
+
+
+def _geometry_pair_count(first, second):
+    # Normalized segments are increasing. Count distinct coordinates, including
+    # multiple crossings of the same pair, without exhausting a generator.
+    points = set()
+    for x, y, u, v in first:
+        if y == v:
+            for a, b, c, d in second:
+                if a == c and x <= a <= u and b <= y <= d:
+                    points.add((a, y))
+        else:
+            for a, b, c, d in second:
+                if b == d and a <= x <= c and y <= b <= v:
+                    points.add((x, b))
+    return len(points)
+
+
+def _v1_metrics(graph, nets, products, choices, positions, rotations, trunk_x, gap,
+                crossing_weight):
+    segments = {}
+    obstacles = 0
+    bodies = _body_cells(graph, positions, rotations)
+    for product in products:
+        driver, sinks = _physical_pin_points(
+            graph, nets, product, positions, rotations,
+        )
+        if driver is None or not sinks:
+            segments[product.source] = ()
+            continue
+        item = _physical_segments(
+            choices[product.source], driver, sinks,
+            trunk_x.get(product.source), gap,
+        )
+        segments[product.source] = item
+        obstacles += _segment_obstacles(item, bodies)
+
+    sources = sorted(segments)
+    pair_counts = {}
+    for index, source in enumerate(sources):
+        for other in sources[index + 1:]:
+            count = _geometry_pair_count(segments[source], segments[other])
+            if count:
+                pair_counts[source, other] = count
+    length = sum(
+        abs(x2 - x1) + abs(y2 - y1)
+        for net_segments in segments.values()
+        for x1, y1, x2, y2 in net_segments
+    )
+    cost = (length + crossing_weight * sum(sqrt(count) for count in pair_counts.values())
+            + 4 * obstacles)
+    return {
+        "cost": cost,
+        "length": length,
+        "crossings": sum(pair_counts.values()),
+        "crossing_pairs": len(pair_counts),
+        "obstacles": obstacles,
+        "segments": segments,
+    }
+
+
+def _v1_refine_order(graph, nets, plan, choices, y, positions, rotations,
+                     trunk_x, gap, banks, crossing_weight, max_rounds=1):
+    started = time.perf_counter()
+    bank_members = {node for bank in banks for node in bank}
+    incident = defaultdict(set)
+    for product in plan.products:
+        incident[product.driver].add(product.source)
+        for node, _, _ in product.taps:
+            incident[node].add(product.source)
+
+    initial = _v1_metrics(
+        graph, nets, plan.products, choices, positions, rotations,
+        trunk_x, gap, crossing_weight,
+    )
+    current = initial["cost"]
+    obstacles = initial["obstacles"]
+    products = {item.source: item for item in plan.products}
+    changes = 0
+    rounds = []
+    by_rank = defaultdict(list)
+    for node, rank in plan.rank.items():
+        by_rank[rank].append(node)
+    for _ in range(max_rounds):
+        round_changes = 0
+        for rank in sorted(by_rank):
+            stage = sorted(by_rank[rank], key=lambda node: (y[node], node))
+            for left, right in zip(stage, stage[1:]):
+                if left in bank_members or right in bank_members:
+                    continue
+                lbox, rbox = plan.boxes[left], plan.boxes[right]
+                if lbox[3] - lbox[1] != rbox[3] - rbox[1]:
+                    continue
+                affected = incident[left] | incident[right]
+                if not affected:
+                    continue
+                old_positions = dict(positions)
+                dy_left = y[right] - y[left]
+                dy_right = y[left] - y[right]
+                for part, _ in plan.members[left].items():
+                    x, old_y = positions[part]
+                    positions[part] = (x, old_y + dy_left)
+                for part, _ in plan.members[right].items():
+                    x, old_y = positions[part]
+                    positions[part] = (x, old_y + dy_right)
+
+                old_segments = initial["segments"]
+                candidate_segments = {}
+                bodies = _body_cells(graph, positions, rotations)
+                for source in affected:
+                    product = products[source]
+                    driver, sinks = _physical_pin_points(
+                        graph, nets, product, positions, rotations,
+                    )
+                    candidate_segments[source] = (
+                        () if driver is None or not sinks else
+                        _physical_segments(
+                            choices[source], driver, sinks,
+                            trunk_x.get(source), gap,
+                        )
+                    )
+                affected_pairs = {
+                    tuple(sorted((source, other)))
+                    for source in affected for other in old_segments if other != source
+                }
+                old_cross = sum(
+                    sqrt(_geometry_pair_count(
+                        old_segments[a], old_segments[b],
+                    ))
+                    for a, b in affected_pairs
+                )
+                new_cross = sum(
+                    sqrt(_geometry_pair_count(
+                        candidate_segments.get(a, old_segments[a]),
+                        candidate_segments.get(b, old_segments[b]),
+                    ))
+                    for a, b in affected_pairs
+                )
+                old_length = sum(
+                    abs(x2 - x1) + abs(y2 - y1)
+                    for source in affected for x1, y1, x2, y2 in old_segments[source]
+                )
+                new_length = sum(
+                    abs(x2 - x1) + abs(y2 - y1)
+                    for source in affected for x1, y1, x2, y2 in candidate_segments[source]
+                )
+                # Moving a body can change even non-incident nets. Compare
+                # the entire proposed occupancy against the last accepted one.
+                new_obstacles = sum(
+                    _segment_obstacles(candidate_segments.get(src, segments), bodies)
+                    for src, segments in old_segments.items()
+                )
+                delta = ((new_length - old_length)
+                         + crossing_weight * (new_cross - old_cross)
+                         + 4 * (new_obstacles - obstacles))
+                if delta < -1e-9:
+                    y[left], y[right] = y[right], y[left]
+                    for source, segment in candidate_segments.items():
+                        old_segments[source] = segment
+                    current += delta
+                    obstacles = new_obstacles
+                    changes += 1
+                    round_changes += 1
+                else:
+                    positions.clear()
+                    positions.update(old_positions)
+        rounds.append({
+            "modifications": round_changes,
+            "cost": round(current, 6),
+        })
+        if not round_changes:
+            break
+
+    final = _v1_metrics(
+        graph, nets, plan.products, choices, positions, rotations,
+        trunk_x, gap, crossing_weight,
+    )
+    if abs(current - final["cost"]) > 2e-6:
+        raise AssertionError(f"V1 incremental cost {current} != recomputed {final['cost']}")
+    return y, positions, {
+        "initial_cost": round(initial["cost"], 6),
+        "global_cost": round(final["cost"], 6),
+        "modifications": changes,
+        "rounds": rounds,
+        "virtual_crossings": final["crossings"],
+        "virtual_crossing_pairs": final["crossing_pairs"],
+        "obstacles": final["obstacles"],
+        "seconds": round(time.perf_counter() - started, 6),
+    }
 
 
 @timed("placement")
@@ -233,7 +949,7 @@ def _tap_order(graph, plan, stages, gap, variant):
     return y
 
 
-def route_products(graph, nets, config, plan, variant):
+def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
     from .tc_route import MazeRouter
     checkpoint()
     columns = defaultdict(list)
@@ -245,39 +961,79 @@ def route_products(graph, nets, config, plan, variant):
     pitch = max(config.routing.wire_spacing, config.geometry.wire_clearance)
     y = _tap_order(graph, plan, stages, gap, variant)
     _align_banks(plan, stages, y, gap)
-    # Interval-color the shared product spans. Direct products need no dedicated lane.
-    lanes = defaultdict(Tracks)
-    assignments = {}
-    for product in sorted(plan.products, key=lambda p: (-len(p.taps), p.source)):
-        if product.source not in plan.trunks:
-            continue
-        first, last = plan.trunks[product.source]
-        rank = last if variant % 2 and last in columns else first
-        projections = [y[product.driver]+product.outlet]
-        projections.extend(y[n]+dy for n, dy, _ in product.taps)
-        lo, hi = min(projections), max(projections)
-        if hi <= lo:
-            continue
-        band = lanes[rank]
-        lane = band.available(lo, hi)
-        band.reserve(lane, lo, hi)
-        assignments[product.source] = (rank, lane, lo, hi)
-
-    x, origins = {}, {}
-    cursor = 0
-    for rank, stage in zip(ranks, stages):
-        clearance = clearances[rank]
-        axis = cursor - min(plan.boxes[i][0] for i in stage)
-        x.update(dict.fromkeys(stage, axis))
-        right = axis + max(plan.boxes[i][2] for i in stage)
-        origins[rank] = right + clearance
-        cursor = origins[rank] + max(0, len(lanes[rank].lanes)-1)*pitch + clearance
+    plan.transports, plan.transport_stats = _select_transports(
+        plan, y, gap, crossing_weight=config.routing.weights.crossing,
+    )
+    selected_trunks = {
+        source: transport.trunk
+        for source, transport in plan.transports.items()
+        if transport.trunk is not None
+    }
+    if transport_policy == "cost":
+        plan.trunks = selected_trunks
     # Rotate the entire signal field only when its native devices allow it.
     horizontal = (variant % 2 and config.placement.allow_rotations
                   and not any(n["kind"].startswith("sram") for n in graph.nodes))
     rot = int(horizontal)
-    positions = {part: transform((x[i]+dx, y[i]+dy), (0, 0), rot)
-                 for i, members in plan.members.items() for part, (dx, dy) in members.items()}
+
+    def assign_lanes():
+        # Interval-color the shared product spans. Direct products need no lane.
+        lanes_ = defaultdict(Tracks)
+        assignments_ = {}
+        for product in sorted(plan.products, key=lambda p: (-len(p.taps), p.source)):
+            if product.source not in plan.trunks:
+                continue
+            first, last = plan.trunks[product.source]
+            rank = last if variant % 2 and last in columns else first
+            projections = [y[product.driver]+product.outlet]
+            projections.extend(y[n]+dy for n, dy, _ in product.taps)
+            lo, hi = min(projections), max(projections)
+            if hi <= lo:
+                continue
+            band = lanes_[rank]
+            lane = band.available(lo, hi)
+            band.reserve(lane, lo, hi)
+            assignments_[product.source] = (rank, lane, lo, hi)
+        return lanes_, assignments_
+
+    def build_positions():
+        x_ = {}
+        origins_ = {}
+        cursor_ = 0
+        for rank, stage in zip(ranks, stages):
+            clearance = clearances[rank]
+            axis = cursor_ - min(plan.boxes[i][0] for i in stage)
+            x_.update(dict.fromkeys(stage, axis))
+            right = axis + max(plan.boxes[i][2] for i in stage)
+            origins_[rank] = right + clearance
+            cursor_ = (origins_[rank]
+                       + max(0, len(lanes[rank].lanes)-1)*pitch + clearance)
+        positions_ = {
+            part: transform((x_[i]+dx, y[i]+dy), (0, 0), rot)
+            for i, members in plan.members.items()
+            for part, (dx, dy) in members.items()
+        }
+        return positions_, origins_
+
+    lanes, assignments = assign_lanes()
+    positions, origins = build_positions()
+    if transport_policy == "cost" and not rot:
+        trunk_x = {
+            source: origins[rank] + lane*pitch
+            for source, (rank, lane, _, _) in assignments.items()
+        }
+        y, positions, v1 = _v1_refine_order(
+            graph, nets, plan, plan.transports, y, positions,
+            dict.fromkeys(positions, rot), trunk_x, gap, plan.banks,
+            config.routing.weights.crossing, max_rounds=1,
+        )
+        plan.transport_stats["v1"] = v1
+        lanes, assignments = assign_lanes()
+        positions, origins = build_positions()
+    else:
+        plan.transport_stats["v1"] = {
+            "status": "skipped_rotated" if rot else "legacy_policy",
+        }
     rotations = dict.fromkeys(positions, rot)
     tracks = {}
     for src, (rank, lane, lo, hi) in assignments.items():
@@ -287,6 +1043,10 @@ def route_products(graph, nets, config, plan, variant):
         tracks[src] = SchematicTrack(src, kind, not horizontal, coordinate,
                                      start, end, ())
     router = MazeRouter(graph, positions, config=config, nets=nets, rotations=rotations, tracks=tracks)
+    if transport_policy == "cost":
+        configure_trees(router, [src for src, t in plan.transports.items()
+                                 if t.kind == "hierarchical_tree"], gap, horizontal)
+    routing_started = time.perf_counter()
     ok, failures = router.route_all(config.routing.ripup_iterations, fanout_first=True)
     if not ok:
         failed = set(router.failed_nets)
@@ -301,7 +1061,19 @@ def route_products(graph, nets, config, plan, variant):
             for side in {r, ranks_before.get(r, r)}:
                 plan.pressure[side] = min(6, plan.pressure[side]+isqrt(count))
         raise RuntimeError(f"PCL could not connect {failures} nets")
-    router.refine_schematic_routes(2, net_ids=set(nets)-set(tracks))
+    router.refine_schematic_routes(2, net_ids=set(nets)-set(tracks)-set(router.cluster_plans))
+    plan.transport_stats["routing_seconds"] = round(
+        time.perf_counter() - routing_started, 6,
+    )
+    plan.transport_stats["routing_diagnostics"] = router.diagnostics()
+    applied = {
+        product.source: (
+            plan.transports[product.source].kind if transport_policy == "cost"
+            else "legacy_trunk" if product.source in plan.trunks else "direct"
+        )
+        for product in plan.products
+    }
+    plan.transport_stats["applied_transport_policy"] = transport_policy
     trace = {
         "spacing": {"component_gap": gap, "clearance": clearances, "cut_demand": plan.demand,
                     "congestion_extra": dict(plan.pressure)},
@@ -310,13 +1082,27 @@ def route_products(graph, nets, config, plan, variant):
         "stages": [sorted(stage, key=y.get) for stage in stages],
         "shared_products": sorted(plan.trunks),
         "routed_trunks": sorted(router.guided_spans),
+        "trunk_guides": {src: (t.kind, t.vertical, t.coordinate, t.start, t.end)
+                         for src, t in tracks.items()},
+        "transport_policy": transport_policy,
+        "transport_prediction": dict(plan.transport_stats),
         "products": [
             {"source": p.source, "producer": p.driver, "consumers": [
                 {"block": n, "input_offset": dy, "feedback": back}
                 for n, dy, back in p.taps],
+             "transport": plan.transports[p.source].kind,
+             "planned_transport": applied[p.source],
+             "transport_cost": plan.transports[p.source].estimated_cost,
+             "transport_crossings": plan.transports[p.source].incremental_crossings,
+             "transport_clusters": plan.transports[p.source].clusters,
+             "transport_candidates": {
+                 kind: cost for kind, cost in plan.transports[p.source].candidates
+             },
+             "trunk_rank": plan.transports[p.source].trunk_rank,
              "trunk_stage": assignments[p.source][0] if p.source in assignments else None,
              "lane": assignments[p.source][1] if p.source in assignments else None}
             for p in plan.products
         ],
     }
+    record_routes(trace, router)
     return positions, router.export_wires(), rotations, trace

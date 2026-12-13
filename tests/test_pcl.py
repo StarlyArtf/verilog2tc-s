@@ -1,11 +1,15 @@
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 from verilog2tc.tc_binary import parse_circuit_bytes
 from verilog2tc.tc_ir import TCNetlist
 from verilog2tc.tc_route import route_and_emit
 from verilog2tc.tc_config_resolver import ConfigResolver
-from verilog2tc.tc_pcl import plan_products, _spacing
+from verilog2tc.tc_pcl import (
+    Product, _choose_transport, _cross_penalty, _normalize_segments,
+    _geometry_pair_count, _v1_refine_order, configure_trees, _pair_intersections, _segments_cross, _spacing, plan_products,
+)
 from verilog2tc.tc_topology import analyze_nets
 from verilog2tc.tc_validation import validate_layout
 from verilog2tc.tech_map import map_yosys_to_tc
@@ -19,7 +23,29 @@ class PclTests(unittest.TestCase):
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         validate_layout(graph, board)
         self.assertTrue(stats["layout"].startswith("pcl-"))
-        return board, debug["trace"]["pcl"]
+        trace = debug["trace"]["pcl"]
+        prediction = trace["transport_prediction"]
+        self.assertLessEqual(
+            prediction["global_cost"], prediction["initial_global_cost"],
+        )
+        self.assertTrue(all(round_["delta"] <= 1e-9 for round_ in prediction["rounds"]))
+        v1 = prediction.get("v1", {})
+        self.assertIn("v1", prediction)
+        if "initial_cost" in v1:
+            self.assertLessEqual(v1["global_cost"], v1["initial_cost"])
+            self.assertAlmostEqual(v1["rounds"][-1]["cost"], v1["global_cost"], places=5)
+            prior = v1["initial_cost"]
+            for round_ in v1["rounds"]:
+                self.assertLessEqual(round_["cost"], prior)
+                prior = round_["cost"]
+        diagnostics = prediction["routing_diagnostics"]
+        self.assertIn("astar_expansions", diagnostics)
+        self.assertIn("max_net_astar_expansions", diagnostics)
+        self.assertIn("ripup_attempts", diagnostics)
+        self.assertIn("trunk_access_failures", diagnostics)
+        self.assertIn("pin_escape_failures", diagnostics)
+        self.assertLessEqual(len(diagnostics["top10_astar_nets"]), 10)
+        return board, trace
 
     def test_intermediate_trunk(self):
         g = TCNetlist("shared")
@@ -31,6 +57,150 @@ class PclTests(unittest.TestCase):
         board, trace = self.layout(g)
         self.assertIn(shared, trace["routed_trunks"])
         self.assertEqual(board, self.layout(g)[0])
+
+    def choose_transport(self, driver, taps, ranks, ys, gap=4):
+        product = Product(0, driver, 0, tuple(taps))
+        plan = SimpleNamespace(rank=ranks, demand={})
+        return _choose_transport(product, plan, ys, gap)
+
+    def test_transport_structures_are_cost_selected(self):
+        direct = self.choose_transport(
+            1, [(2, 0, False)], {1: 0, 2: 1}, {1: 0, 2: 4},
+        )
+        self.assertEqual(direct.kind, "direct")
+
+        local = self.choose_transport(
+            1,
+            [(2, 0, False), (3, 1, False), (4, -1, False)],
+            {1: 0, 2: 1, 3: 1, 4: 1},
+            {1: 0, 2: 0, 3: 2, 4: 4},
+        )
+        self.assertEqual(local.kind, "local_trunk")
+
+        global_trunk = self.choose_transport(
+            1,
+            [(2, 0, False), (3, 1, False), (4, -1, False), (5, 0, False)],
+            {1: 0, 2: 1, 3: 1, 4: 1, 5: 1},
+            {1: 0, 2: 0, 3: 10, 4: 20, 5: 30},
+        )
+        self.assertEqual(global_trunk.kind, "global_trunk")
+
+        taps = tuple((node, 0, False) for node in range(2, 12))
+        ranks = {1: 0, **{node: 1 if node < 7 else 10 for node in range(2, 12)}}
+        ys = {1: 10}
+        ys.update({node: 0 if node < 7 else 24 for node in range(2, 12)})
+        tree = self.choose_transport(1, taps, ranks, ys)
+        self.assertEqual(tree.kind, "hierarchical_tree")
+
+        feedback = self.choose_transport(
+            10,
+            [(11, 0, False), (2, 0, True), (3, 1, True)],
+            {10: 10, 11: 11, 2: 1, 3: 1},
+            {10: 0, 11: 3, 2: 2, 3: 4},
+        )
+        self.assertEqual(feedback.kind, "feedback_loop")
+        for result in (direct, local, global_trunk, tree, feedback):
+            self.assertEqual(
+                [kind for kind, _ in result.candidates],
+                ["direct", "local_trunk", "global_trunk",
+                 "hierarchical_tree", "feedback_loop"],
+            )
+
+    def test_v1_all_segment_pairs_and_duplicate_corners(self):
+        left = ((0, 0, 10, 0), (0, 4, 10, 4), (0, 0, 0, 4))
+        right = ((0, 0, 3, 0), (0, 0, 0, 4), (5, 0, 5, 4))
+        self.assertEqual(_geometry_pair_count(left, right), 4)
+        self.assertEqual(_geometry_pair_count(right, left), 4)
+
+    def test_v1_moving_body_changes_unrelated_net(self):
+        graph = TCNetlist("obstacle")
+        fixed = graph.cc_input(1, "fixed")
+        left, right = graph.const(1, 1), graph.const(0, 1)
+        for src, name in ((fixed, "pass"), (left, "hi"), (right, "lo")):
+            graph.cc_output(src, 1, name)
+        nets = analyze_nets(graph)
+        plan = plan_products(graph, nets)
+        # Only the two constants may exchange rows. The unchanged pass-through
+        # crosses the left constant before, but neither constant after, the swap.
+        plan.rank = {0: 0, left: 1, right: 1, 3: 2, 4: 3, 5: 4}
+        positions = dict(enumerate([(0, 0), (12, 0), (25, 12), (20, 0), (40, 12), (40, 0)]))
+        choices = {n: SimpleNamespace(kind="direct") for n in nets}
+        _, _, v1 = _v1_refine_order(
+            graph, nets, plan, choices, {n: y for n, (_, y) in positions.items()},
+            positions, dict.fromkeys(positions, 0), {}, 4, (), 1)
+        self.assertEqual(v1["modifications"], 1)
+        self.assertEqual(v1["rounds"][-1]["cost"], v1["global_cost"])
+        self.assertEqual(v1["obstacles"], 0)
+
+    def test_physical_tree_and_rollback(self):
+        from verilog2tc.tc_route import MazeRouter, build_tc_comps
+        from unittest.mock import patch
+        graph = TCNetlist("tree")
+        src = graph.cc_input(1, "src")
+        positions = {src: (0, 0)}
+        for i, y in enumerate((-28, -20, 20, 28)):
+            graph.cc_output(src, 1, f"q{i}")
+            positions[i+1] = (36, y)
+        for fail in (False, True):
+            router = MazeRouter(graph, positions, nets=analyze_nets(graph))
+            configure_trees(router, [src], 4)
+            self.assertEqual(len(router.cluster_plans[src]), 2)
+            original = router._route_pair
+            calls = []
+            def attempt(net, sources, target):
+                calls.append((set(sources), target))
+                if fail and len(calls) == 2:
+                    return None
+                return original(net, sources, target)
+            with patch.object(router, "_route_pair", side_effect=attempt):
+                self.assertTrue(router.route_all()[0])
+            self.assertIn(calls[0][1], calls[1][0])
+            self.assertNotIn(router.footprints[src].output, calls[1][0])
+            self.assertEqual(router.routed_clusters, {} if fail else {src: 2})
+            validate_layout(graph, {"components": build_tc_comps(graph, positions),
+                                    "wires": router.export_wires()})
+
+    def test_rotated_pin_lock_keeps_physical_clusters(self):
+        from verilog2tc.tc_pcl import route_locked
+        from verilog2tc.tc_route import MazeRouter, build_tc_comps
+        graph = TCNetlist("rotated_tree")
+        src = graph.cc_input(1, "src")
+        positions = {src: (0, 0)}
+        for i, x in enumerate((-28, -20, 20, 28)):
+            graph.cc_output(src, 1, f"q{i}")
+            positions[i+1] = (x, 36)
+        rotations = dict.fromkeys(positions, 1)
+        router = MazeRouter(graph, positions, nets=analyze_nets(graph), rotations=rotations)
+        trace = {"direction": "down", "spacing": {"component_gap": 4},
+                 "trunk_guides": {}, "transport_prediction": {},
+                 "products": [{"source": src, "planned_transport": "hierarchical_tree"}]}
+        self.assertTrue(route_locked(router, trace, (0, 0)))
+        self.assertEqual(trace["routed_clusters"], {src: 2})
+        self.assertEqual(trace["transport_prediction"]["tree_applied"], 1)
+        validate_layout(graph, {"components": build_tc_comps(graph, positions, rotations=rotations),
+                                "wires": router.export_wires()})
+
+    def test_virtual_transport_crossings(self):
+        horizontal = (0, 4, 16, 4)
+        crossing = (7, 0, 7, 8)
+        parallel = (2, 5, 14, 5)
+        self.assertTrue(_segments_cross(horizontal, crossing))
+        self.assertFalse(_segments_cross(horizontal, parallel))
+        self.assertEqual(
+            _pair_intersections((crossing,), ((1, horizontal),)),
+            {1: 1},
+        )
+        self.assertEqual(
+            _normalize_segments((
+                (0, 0, 4, 0), (3, 0, 8, 0), (8, 0, 10, 0),
+                (3, 7, 3, 7), (5, 2, 5, 9),
+            )),
+            ((0, 0, 10, 0), (5, 2, 5, 9)),
+        )
+        self.assertAlmostEqual(
+            _cross_penalty({1: 1, 2: 5, 3: 10}),
+            1 + 5 ** 0.5 + 10 ** 0.5,
+        )
 
     def test_register_loop(self):
         g = TCNetlist("feedback")

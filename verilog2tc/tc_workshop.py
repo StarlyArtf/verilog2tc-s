@@ -116,6 +116,12 @@ def translate_guides(trace, offset):
     def box(b):
         return (*point(b[:2]), *point(b[2:]))
 
+    if pcl := trace.get("pcl"):
+        from .tc_pcl import shifted_guides
+        pcl["trunk_guides"] = {
+            t.net: (t.kind, t.vertical, t.coordinate, t.start, t.end)
+            for t in shifted_guides(pcl, offset)
+        }
     if schematic := trace.get("constructive"):
         schematic["regions"] = {name: box(b) for name, b in schematic["regions"].items()}
         schematic["internal_bounds"] = box(schematic["internal_bounds"])

@@ -42,6 +42,8 @@ def compile_verilog_to_tc(
     topology_feedback: bool | None = None,
     fallback: str | None = None,
     target: str = "foundry",
+    pins: str | None = None,
+    export_pins: str | None = None,
 ) -> dict:
     if verbose:
         print(f"[1/4] Yosys word-level elaboration: {', '.join(verilog_files)}")
@@ -61,6 +63,13 @@ def compile_verilog_to_tc(
     if os.path.isdir(out_file) or not out_file.endswith(".data"):
         out_file = os.path.join(out_file, "circuit.data")
     output = Path(out_file)
+    if pins or export_pins:
+        from .tc_pin_map import load_pins, pin_map, validate_pins
+        if target != "foundry":
+            raise ValueError("Pin maps require --target foundry")
+        if export_pins and (Path(export_pins).suffix.lower() != ".json" or Path(export_pins).exists()):
+            raise ValueError("--export-pins requires a new .json file")
+    locked_pins = load_pins(pins, tc_ir) if pins else None
     diagnostics = None
     debug = None
     if layout_debug or routing_debug or export_svg:
@@ -84,6 +93,7 @@ def compile_verilog_to_tc(
             description=description or f"Compiled from Verilog module {top} by verilog2tc",
             verbose=verbose, layout=layout, config=layout_config, debug=debug,
             topology_feedback=topology_feedback, fallback=fallback, target=target,
+            **({"locked_pins": locked_pins} if pins else {}),
         )
         stats["hierarchy"] = "flat"
         if target == "architecture" or "sram" in kind_counts or "sram_bank" in kind_counts:
@@ -114,6 +124,15 @@ def compile_verilog_to_tc(
         if diagnostics is not None:
             write_debug(diagnostics, debug, tc_ir, layout=layout_debug,
                         routing=routing_debug, svg=export_svg)
+        if export_pins:
+            data = validate_pins(pin_map(blob), tc_ir)
+            for name, spec in (locked_pins or {}).items():
+                if "mode" in spec:
+                    data[name]["mode"] = spec["mode"]
+            path = Path(export_pins)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
         temporary.replace(output)
     except (ValueError, AssertionError, RuntimeError, OSError) as error:
         if diagnostics is not None:
@@ -129,6 +148,9 @@ def compile_verilog_to_tc(
     stats["kind_counts"] = dict(kind_counts)
     stats["wide_report"] = tc_ir.wide_report
     if verbose:
+        if expansion := stats.get("canvas", {}).get("pin_expansion"):
+            print(f"      Pin columns expanded by {expansion['left']} slots left, "
+                  f"{expansion['right']} right. Check parent circuit connections.")
         status = ("experimental: component bodies ignored, pin and wire checks passed"
                   if layout == "blackbox-extreme" else "0 DRC!")
         print(
@@ -188,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hierarchy", choices=("flat", "preserve"), default="flat",
                     help="Flatten RTL (default) or preserve instances in a package named after the top module")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
+    ap.add_argument("--pins", help="Keep Foundry pin rows from JSON or circuit.data, expand outward as needed (mode: fixed locks X too)")
+    ap.add_argument("--export-pins", help="Save flat Foundry exterior slots to a new JSON file")
     ap.add_argument("--layout-seed", type=int, help="Deterministic seed for stable component IDs")
     ap.add_argument("--layout-debug", action="store_true",
                     help="Write structure tree, constraints and placement candidate JSON")
@@ -222,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--cycles must be positive")
         topology_feedback = args.layout in {"auto", "topology"} and not preserve
         if preserve:
+            if args.pins or args.export_pins:
+                raise ValueError("Pin maps require --hierarchy flat")
             if args.fallback:
                 raise ValueError("--fallback applies to flat exports only")
             _compile_hierarchy(args, config)
@@ -232,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             layout=args.layout, layout_config=config, layout_debug=args.layout_debug,
             routing_debug=args.routing_debug, export_svg=args.export_svg, debug_dir=args.debug_dir,
             config_metadata=resolved, topology_feedback=topology_feedback, fallback=args.fallback,
-            target=args.target,
+            target=args.target, pins=args.pins, export_pins=args.export_pins,
         )
     except (ValueError, TypeError, AssertionError, RuntimeError, OSError) as error:
         print(f"verilog2tc: {error}", file=sys.stderr)

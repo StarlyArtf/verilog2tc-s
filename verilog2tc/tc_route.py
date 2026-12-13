@@ -67,9 +67,15 @@ class MazeRouter:
         self.failed_target = {}
         self.heuristic_weight = 1
         self.search_expansions = 0
+        self.net_search_expansions = defaultdict(int)
+        self.ripup_attempts = 0
+        self.trunk_access_failures = 0
+        self.pin_escape_failures = defaultdict(int)
         self.expansion_limit = None
         self.tracks = tracks or {}
         self.guided_spans = {}
+        self.cluster_plans = {}
+        self.routed_clusters = {}
         self.reserved = {}
         for net, track in self.tracks.items():
             for i in range(track.start, track.end + 1):
@@ -180,6 +186,7 @@ class MazeRouter:
     def _uncommit_net(self, net_id: int):
         self.net_paths.pop(net_id, None)
         self.guided_spans.pop(net_id, None)
+        self.routed_clusters.pop(net_id, None)
         for table, points in zip((self.h_occ, self.v_occ, self.via_occ),
                                  self._owned.pop(net_id, ((), (), ()))):
             for point in points:
@@ -281,13 +288,17 @@ class MazeRouter:
             if fallback[0] <= direct * weights.length + 2 * weights.bend + 3 * weights.crossing:
                 return fallback[1]
 
+        usable_sources = 0
         for sx, sy in sources:
             if not self._can_use_cell(sx, sy, 0, net_id, is_via=True):
                 continue
+            usable_sources += 1
             h = (abs(tx - sx) + abs(ty - sy)) * weights.length
             st = (sx, sy, -1)
             best_g[st] = 0
             heapq.heappush(pq, (h * self.heuristic_weight, 0, sx, sy, -1))
+        if not usable_sources and not fallback:
+            self.pin_escape_failures[net_id] += 1
 
         expansions = 0
         feedback = self.nets.get(net_id) and self.nets[net_id].feedback
@@ -312,6 +323,7 @@ class MazeRouter:
 
             expansions += 1
             self.search_expansions += 1
+            self.net_search_expansions[net_id] += 1
             if expansions % 64 == 0:
                 checkpoint()
             for new_heading, (dx, dy) in enumerate(self.DIRECTIONS):
@@ -395,6 +407,7 @@ class MazeRouter:
 
         trunk = [track.point(start), track.point(end)]
         if not self._can_commit(net_id, trunk):
+            self.trunk_access_failures += 1
             return False
         self._commit_vertices(net_id, trunk)
         taps = set(self._walk(*trunk))
@@ -408,12 +421,14 @@ class MazeRouter:
             if reuse:
                 available = {p for p in taps if self._can_use_cell(*p, 0, net_id, is_via=True)}
                 if not available:
+                    self.trunk_access_failures += 1
                     self._uncommit_net(net_id)
                     return False
                 path = self._route_pair(net_id, available, point)
             else:
                 path = self._route_pair(net_id, taps, point)
             if path is None:
+                self.trunk_access_failures += 1
                 self._uncommit_net(net_id)
                 return False
             if reuse:
@@ -425,11 +440,47 @@ class MazeRouter:
         self.guided_spans[net_id] = trunk
         return True
 
+    def _route_clusters(self, net, source):
+        """Attach one representative per cluster, then grow its local subtree."""
+        tree = {source}
+        groups = self.cluster_plans[net]
+        for group in groups:
+            local = set()
+            for target in group:
+                starts = local or tree
+                available = {p for p in starts if self._can_use_cell(*p, 0, net, is_via=True)}
+                path = self._route_pair(net, available, target) if available else None
+                if not path:
+                    return False
+                # Trim reused edges. A branch must not rejoin a different
+                # subtree: roll back and use ordinary routing in that case.
+                cut = max(i for i, p in enumerate(path) if p in tree)
+                if path[cut] not in available:
+                    return False
+                branch = path[cut:]
+                if len(branch) > 1:
+                    self._commit_path(net, branch)
+                tree.update(branch)
+                if local:
+                    local.update(branch)
+                else:
+                    # The representative pin may have only one escape. Allow
+                    # taps on the nearby feed, but not on the upstream tree.
+                    radius = max(4, max(abs(x-target[0])+abs(y-target[1])
+                                        for x, y in group))
+                    local.update(branch[-(radius+1):])
+        self.routed_clusters[net] = len(groups)
+        return True
+
     def _route_net(self, net_id: int, sp: tuple[int, int], dps: list[tuple[int, int]]) -> bool:
         if net_id in self.guided_spans:
             return True
         if net_id in self.tracks and self._route_track(net_id, sp, dps):
             return True
+        if net_id in self.cluster_plans and not self.net_paths.get(net_id):
+            if self._route_clusters(net_id, sp):
+                return True
+            self._uncommit_net(net_id)
         tree_pts = {sp}
         for path in self.net_paths[net_id]:
             for a, b in zip(path, path[1:]):
@@ -494,6 +545,7 @@ class MazeRouter:
             for table in (self.via_occ, self.h_occ, self.v_occ):
                 owner = table.get(point)
                 if (owner is None or owner == net or owner in locked or owner in self.guided_spans
+                        or owner in self.routed_clusters
                         or owner not in by_id):
                     continue
                 blockers[owner] = min(distance, blockers.get(owner, distance))
@@ -501,6 +553,7 @@ class MazeRouter:
         # Expand the eviction set gradually. Do not tear up every tree near
         # every sink, especially when just one remote branch is blocked.
         victims = sorted(blockers, key=lambda n: (blockers[n], len(by_id[n][3]), n))[:radius]
+        self.ripup_attempts += len(victims)
         saved = {n: self.net_paths[n] for n in victims}
         for n in victims:
             self._uncommit_net(n)
@@ -612,6 +665,7 @@ class MazeRouter:
                             blockers.add(b)
             for b in blockers:
                 self._uncommit_net(b)
+            self.ripup_attempts += len(blockers)
 
             to_route = list(failed) + [(b, net_by_id[b][2], net_by_id[b][3]) for b in sorted(blockers)]
             failed = []
@@ -621,6 +675,32 @@ class MazeRouter:
 
         self.failed_nets = tuple(net for net, _, _ in failed)
         return len(failed) == 0, len(failed)
+
+    def diagnostics(self) -> dict:
+        top = sorted(
+            self.net_search_expansions.items(),
+            key=lambda item: (-item[1], item[0]),
+        )[:10]
+        labels = {
+            node["id"]: node.get("label", "")
+            for node in self.g.nodes
+        }
+        return {
+            "astar_expansions": self.search_expansions,
+            "max_net_astar_expansions": top[0][1] if top else 0,
+            "ripup_attempts": self.ripup_attempts,
+            "trunk_access_failures": self.trunk_access_failures,
+            "pin_escape_failures": sum(self.pin_escape_failures.values()),
+            "top10_astar_nets": [
+                {
+                    "net_id": net,
+                    "label": labels.get(net, ""),
+                    "expansions": count,
+                    "loads": len(self.nets[net].sinks) if net in self.nets else 0,
+                }
+                for net, count in top
+            ],
+        }
 
     def _net_crossings(self, net):
         horizontal, vertical, _ = self._owned[net]
@@ -1100,10 +1180,17 @@ def route_and_emit(
     topology_feedback: bool | None = None,
     fallback: str | None = None,
     target: str = "foundry",
+    locked_pins: dict | None = None,
 ) -> tuple[bytes, dict]:
     """Select a fully connected layout and verify its serialized representation."""
     if layout not in ("auto", "semantic", "topology", "constructive", "channels", "maze", "pcl", "blackbox", "blackbox-extreme"):
         raise ValueError(f"Unknown layout: {layout!r}")
+    if locked_pins is not None:
+        from .tc_pin_map import validate_pins
+        if target != "foundry":
+            raise ValueError("Pin maps require a Foundry export")
+        validate_pins(locked_pins, g)
+        topology_feedback = False  # Avoid unconstrained re-placement after the final lock.
     if topology_feedback is None:
         topology_feedback = layout == "auto"
     if topology_feedback and layout not in {"auto", "topology"}:
@@ -1158,7 +1245,7 @@ def route_and_emit(
                 blob, stats = _emit_strategy(
                     g, custom_id, description, verbose, engine, config, trial,
                     nets, recognition, _affinity_level, feedback_available,
-                    automatic=layout == "auto", allow_global_relayout=fallback == "adaptive",
+                    locked_pins=locked_pins, automatic=layout == "auto", allow_global_relayout=fallback == "adaptive",
                 )
         except (AssertionError, RuntimeError, ValueError, PhaseTimeout) as error:
             failures = trial.get("rejected") or [{"candidate": engine, "error": str(error),
@@ -1270,7 +1357,7 @@ def route_and_emit(
 
 def _emit_strategy(g, custom_id, description, verbose, layout, config, requested,
                    nets, recognition, _affinity_level, topology_feedback, *, automatic,
-                   allow_global_relayout):
+                   allow_global_relayout, locked_pins=None):
     from .tc_geometry import layout_footprint
     from .tc_validation import layout_components, physical_components
 
@@ -1355,11 +1442,18 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         if layout == "pcl":
             from .tc_pcl import plan_products, route_products
             plan = plan_products(g, nets, recognition)
-            for variant in range({"fast": 1, "thorough": 6}.get(config.effort, 4)):
+            legacy_trunks = dict(plan.trunks)
+            variants = {"fast": 1, "thorough": 8}.get(config.effort, 6)
+            for variant in range(variants):
+                plan.trunks = dict(legacy_trunks)
+                transport_policy = "legacy" if variant < 4 else "cost"
                 begin = time.perf_counter()
                 name = f"pcl-{variant}"
                 try:
-                    pos, wires, rotations, trace = route_products(g, nets, config, plan, variant)
+                    pos, wires, rotations, trace = route_products(
+                        g, nets, config, plan, variant,
+                        transport_policy=transport_policy,
+                    )
                     candidates.append(evaluate(name, pos, wires, {"pcl": trace},
                                                time.perf_counter() - begin, rotations))
                     plan.connected = True
@@ -1821,6 +1915,9 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         from .tc_congestion import analyze_congestion, congestion_summary
         congestion = congestion_summary(analyze_congestion(g, parsed, geometry=geometry))
         interface_board = None
+        if target == "foundry":
+            from .tc_pin_map import check_pin_access
+            canvas["pin_access"] = check_pin_access(parsed["components"], geometry.footprints)
         logical_board = {**parsed, "components": logical}
         if target == "architecture":
             interface_board = logical_board
@@ -1866,7 +1963,13 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             wires = (chosen.circuit["wires"] if chosen.trace.get("shortcuts")
                      else cleanup_wires(chosen.circuit["wires"], pin_points))
             tc_comps, wires, workshop = center_candidate(tc_comps, wires)
+            if locked_pins is not None:
+                from .tc_pin_map import lock_slots, verify_slots
+                tc_comps, wires, workshop = lock_slots(
+                    g, locked_pins, tc_comps, wires, workshop, config, nets, chosen.trace.get("pcl"))
             blob = serialize_circuit_v16(hdr, tc_comps, wires)
+            if locked_pins is not None:
+                verify_slots(blob, locked_pins, workshop)
             parsed = decode_ram(parse_circuit_bytes(blob, legacy_fallback=False))
             geometry = validate_layout(g, parsed, ignore_bodies=extreme)
             if target == "foundry":

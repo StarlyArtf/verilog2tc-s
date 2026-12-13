@@ -1,0 +1,12 @@
+{
+  "we_a": {"direction": "input", "bits": 1, "slot": [-5, -2]},
+  "we_b": {"direction": "input", "bits": 1, "slot": [-5, 0]},
+  "ra": {"direction": "input", "bits": 5, "slot": [-5, -4]},
+  "rb": {"direction": "input", "bits": 5, "slot": [-5, -3]},
+  "wa": {"direction": "input", "bits": 5, "slot": [-5, 2]},
+  "wb": {"direction": "input", "bits": 5, "slot": [-5, 3]},
+  "da": {"direction": "input", "bits": 32, "slot": [-5, -1]},
+  "db": {"direction": "input", "bits": 32, "slot": [-5, 1]},
+  "qa": {"direction": "output", "bits": 32, "slot": [5, -1]},
+  "qb": {"direction": "output", "bits": 32, "slot": [5, 0]}
+}

@@ -1,0 +1,118 @@
+import unittest
+from verilog2tc.tc_ir import TCNetlist
+from verilog2tc.tc_pin_map import check_pin_access, pin_map, validate_pins
+from verilog2tc.tc_route import route_and_emit
+
+
+class PinMapTests(unittest.TestCase):
+    def graph(self, reverse=False):
+        g = TCNetlist("locked")
+        a, b = [g.cc_input(1, name) for name in ("ba" if reverse else "ab")]
+        g.cc_output(g.or1(a, b) if reverse else g.and1(a, b), 1, "y")
+        return g
+
+    def test_reorder_and_change_logic(self):
+        pins = pin_map(route_and_emit(self.graph(), layout="pcl", verbose=False)[0])
+        board, _ = route_and_emit(self.graph(True), layout="channels",
+                                  locked_pins=pins, verbose=False)
+        self.assertEqual(pin_map(board), pins)
+
+    def test_manual_slots(self):
+        g = self.graph()
+        pins = pin_map(route_and_emit(g, layout="pcl", verbose=False)[0])
+        for name, slot in zip("aby", [[-4,-2], [-4,2], [4,0]]):
+            pins[name]["slot"] = slot
+        board, _ = route_and_emit(g, layout="pcl", locked_pins=pins, verbose=False)
+        self.assertEqual(pin_map(board), pins)
+
+    def test_pcl_reuses_trunk_after_pin_relocation(self):
+        g = TCNetlist("fanout")
+        src = g.cc_input(1, "d")
+        for i in range(6):
+            g.cc_output(src, 1, f"q{i}")
+        pins = {"d": dict(direction="input", bits=1, slot=[-8, 0])}
+        for i in range(6):
+            pins[f"q{i}"] = dict(direction="output", bits=1, slot=[8, i-3])
+        debug = {}
+        blob, _ = route_and_emit(g, layout="pcl", locked_pins=pins, debug=debug, verbose=False)
+        self.assertEqual(pin_map(blob), pins)
+        trace = debug["trace"]["pcl"]
+        self.assertIn(src, trace["pin_lock"]["reserved"])
+        self.assertIn(src, trace["routed_trunks"])
+        kind, vertical, coordinate, start, end = trace["trunk_guides"][src]
+        self.assertEqual(kind, "PCL Fanout")
+        self.assertTrue(any(
+            a[0 if vertical else 1] == b[0 if vertical else 1] == coordinate
+            for wire in debug["board"]["wires"]
+            for a, b in zip(wire["points"], wire["points"][1:])))
+
+    def test_distant_pins_block_all_four_rays(self):
+        pins = {name: dict(direction="input", bits=1, slot=slot)
+                for name, slot in zip("abcde", [[0,0], [-6,0], [7,0], [0,-5], [0,4]])}
+        with self.assertRaisesRegex(ValueError, "Pin 'a'.*blocked on all four sides"):
+            validate_pins(pins)
+        del pins["e"]
+        validate_pins(pins)
+
+    def test_full_footprint_blocks_last_ray(self):
+        parts = [dict(kind="cc_input", user_label="data", pos=(0,0), rot=0)]
+        parts.extend(dict(kind="on", pos=p, rot=0) for p in [(-32,0), (32,0), (0,-32)])
+        self.assertEqual(check_pin_access(parts)["data"], ["down"])
+        # The RAM anchor is in a different column, but its body crosses the ray.
+        parts.append(dict(kind="ram", pos=(8,32), rot=0))
+        with self.assertRaisesRegex(ValueError, "data.*blocked"):
+            check_pin_access(parts)
+
+    def test_locked_port_with_only_one_open_ray(self):
+        g = TCNetlist("one_side")
+        src = g.cc_input(1, "data")
+        for name in "abc":
+            g.cc_output(src, 1, name)
+        pins = {"data": dict(direction="input", bits=1, slot=[0,0])}
+        for name, slot in zip("abc", [[-4,0], [4,0], [0,-4]]):
+            pins[name] = dict(direction="output", bits=1, slot=slot)
+        blob, stats = route_and_emit(g, layout="pcl", locked_pins=pins, verbose=False)
+        self.assertEqual(pin_map(blob), pins)
+        self.assertEqual(stats["canvas"]["pin_access"]["data"], ["down"])
+
+    def test_default_expands_whole_column_around_fixed_obstacle(self):
+        graph = TCNetlist("elastic")
+        src = graph.cc_input(1, "data")
+        enable = graph.cc_input(1, "en")
+        pins = {"data": dict(direction="input", bits=1, slot=[0, 0]),
+                "en": dict(direction="input", bits=1, slot=[0, 5], mode="horizontal")}
+        for name, slot in zip("abcd", [[-1, 0], [3, 0], [0, -3], [0, 3]]):
+            graph.cc_output(src if name != "d" else enable, 1, name)
+            pins[name] = dict(direction="output", bits=1, mode="fixed", slot=slot)
+        blob, stats = route_and_emit(graph, layout="pcl", locked_pins=pins, verbose=False)
+        actual = pin_map(blob)
+        self.assertEqual(stats["canvas"]["pin_expansion"], {"left": 2, "right": 0})
+        self.assertEqual(actual["data"]["slot"], [-2, 0])
+        self.assertEqual(actual["en"]["slot"], [-2, 5])
+        self.assertEqual(pins["data"]["slot"], [0, 0])
+        for name in "abcd":
+            self.assertEqual(actual[name]["slot"], pins[name]["slot"])
+        pins["data"]["mode"] = "fixed"
+        with self.assertRaisesRegex(ValueError, "blocked on all four sides"):
+            route_and_emit(graph, layout="pcl", locked_pins=pins, verbose=False)
+
+    def test_elastic_output_only_moves_right(self):
+        g = TCNetlist("outward")
+        pins = {"y": dict(direction="output", bits=1, slot=[0, 0])}
+        for name, slot in zip("abcd", [[1, 0], [-3, 0], [0, -3], [0, 3]]):
+            src = g.cc_input(1, name)
+            pins[name] = dict(direction="input", bits=1, mode="fixed", slot=slot)
+        g.cc_output(src, 1, "y")
+        blob, stats = route_and_emit(g, layout="pcl", locked_pins=pins, verbose=False)
+        self.assertEqual(pin_map(blob)["y"]["slot"], [2, 0])
+        self.assertEqual(stats["canvas"]["pin_expansion"], {"left": 0, "right": 2})
+
+    def test_invalid_interface(self):
+        g = self.graph()
+        pins = pin_map(route_and_emit(g, layout="pcl", verbose=False)[0])
+        for wrong in ({}, dict(pins, a=pins["b"]),
+                      dict(pins, a=dict(pins["a"], mode="vertical")),
+                      dict(pins, a=dict(pins["a"], bits=8)),
+                      dict(pins, a=dict(pins["a"], slot=[100,0]))):
+            with self.assertRaises(ValueError):
+                route_and_emit(g, locked_pins=wrong, verbose=False)
