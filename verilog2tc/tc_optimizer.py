@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import replace
 
+from .tc_boolean import BooleanPass
 from .tc_control import ControlPass
 from .tc_logic import LogicTrees, known_bits, logic_depth, simplify_known
 from .tc_regfile import infer_register_files
@@ -128,6 +129,8 @@ class TCOptimizer:
             gates = Counter(n["kind"] for n in graph.nodes)
             graph, _ = self._round(graph, balance=True)
             passes += 1
+            graph, _ = self._round(graph, boolean=True)
+            passes += 1
             for kind in ("and_3_bit", "or_3_bit"):
                 extra = sum(n["kind"] == kind for n in graph.nodes) - gates[kind]
                 if extra > 0:
@@ -137,7 +140,7 @@ class TCOptimizer:
                                       after_lowering=before, final=len(graph.nodes))
         return graph
 
-    def _round(self, g, *, balance=False):
+    def _round(self, g, *, balance=False, boolean=False):
         uses = Counter(src for node in g.nodes for src in node["inputs"])
         aliases = {}
         # Only nodes interned by TCNetlist._comb are pure. Registers, RAM,
@@ -150,9 +153,10 @@ class TCOptimizer:
         order = {}
         original_size = len(g.nodes)
         topo = g.topo_order()
-        facts = known_bits(g, topo) if self.level == 2 and not balance else None
+        facts = known_bits(g, topo) if self.level == 2 and not (balance or boolean) else None
         control = ControlPass(g, topo, pure, grouped, uses, self.counts, facts) if facts else None
         trees = LogicTrees(g, pure, grouped, uses, self.counts) if balance else None
+        logic = BooleanPass(g, pure, grouped, uses, self.counts) if boolean else None
         for i in topo:
             if i not in pure:
                 if trees:
@@ -164,7 +168,9 @@ class TCOptimizer:
             protected = i in grouped or any(g.nodes[src]["kind"].startswith("switch_") for src in args)
             out = None
             if not protected:
-                if trees:
+                if logic:
+                    out = logic.rewrite(i, args, aliases)
+                elif trees:
                     out = trees.rewrite(i, aliases)
                 else:
                     if facts:
