@@ -386,17 +386,20 @@ class YosysToTCMapper:
             a, b = (materialize_range(self.g, operand, offset, width,
                                       cache=self._wide_materialize_cache)
                     for operand in (left, right))
-            partial = operation(a, b, width)
-            result = partial
-            if incoming is not None:
-                amount = self._resize(incoming, 1, width, signed=False)
-                result = operation(partial, amount, width)
-            outgoing = None
-            if offset + width < left.width or final_borrow:
-                outgoing = self.g.ltu(a, b, width) if subtract else self.g.ltu(partial, a, width)
+            if final_borrow and incoming is not None:
+                result, outgoing = self._subtract_with_borrow(a, b, width, incoming)
+            else:
+                partial = operation(a, b, width)
+                result = partial
                 if incoming is not None:
-                    crossed = self.g.ltu(partial, result, width) if subtract else self.g.ltu(result, partial, width)
-                    outgoing = self.g.or1(outgoing, crossed)
+                    amount = self._resize(incoming, 1, width, signed=False)
+                    result = operation(partial, amount, width)
+                outgoing = None
+                if offset + width < left.width or final_borrow:
+                    outgoing = self.g.ltu(a, b, width) if subtract else self.g.ltu(partial, a, width)
+                    if incoming is not None:
+                        crossed = self.g.ltu(partial, result, width) if subtract else self.g.ltu(result, partial, width)
+                        outgoing = self.g.or1(outgoing, crossed)
             steps.append(ChunkStep(offset, width, result, tuple(range(start, len(self.g.nodes))),
                                    incoming, outgoing))
             chunks.append((result, width))
@@ -404,6 +407,17 @@ class YosysToTCMapper:
         self._record_chunks("carry_chain", left.width, steps)
         result = self._wide_result(chunks, left.width)
         return (result, incoming) if final_borrow else result
+
+    def _subtract_with_borrow(self, left, right, width, borrow):
+        # Choose between -right and -right-1 before the add. These
+        # values are shared by every division step using this divisor.
+        addend = self.g.mux(borrow, self.g.neg(right, width), self.g.notw(right, width), bits=width)
+        result = self.g.add(left, addend, width)
+        # The incoming borrow only affects the comparison when the
+        # two words are equal, including when right is all ones.
+        equal = self.g.eq(left, right, width)
+        less = self.g.ltu(left, right, width)
+        return result, self.g.or1(less, self.g.and1(equal, borrow))
 
     def _mul_u32_full(self, left, right):
         """Preserve the high half by widening before multiplication."""
@@ -537,6 +551,19 @@ class YosysToTCMapper:
             width -= 1
         return bits[:width]
 
+    def _unsigned_power_of_two_divmod(self, dividend, width, shift, quotient):
+        value = self.resolve_value(dividend)
+        if quotient and shift < value.width:
+            result = value.slice(shift, value.width - shift)
+        elif not quotient and shift:
+            result = value.slice(0, min(shift, value.width))
+        else:
+            result = self._constant_value(0, 1)
+        result = self._resize_value(result, width, signed=False)
+        if width <= PHYSICAL_WORD_WIDTH:
+            return materialize_range(self.g, result, 0, width, cache=self._wide_materialize_cache)
+        return result
+
     def _wide_divmod(self, left, right, signed, quotient):
         if not signed:
             q, r = self._wide_unsigned_divmod(left, right)
@@ -552,6 +579,61 @@ class YosysToTCMapper:
         result = q if quotient else r
         sign = self.g.xor1(left_sign, right_sign) if quotient else left_sign
         return self._wide_mux_value(sign, result, self._wide_negate(result), width)
+
+    def _map_divmod(self, a_bits, b_bits, width, signed, quotient):
+        constant, divisor = _is_const_bits(b_bits)
+        if not signed and constant and divisor > 0 and divisor.bit_count() == 1:
+            return self._unsigned_power_of_two_divmod(a_bits, width, divisor.bit_length() - 1, quotient)
+
+        if signed and max(len(a_bits), len(b_bits), width) > PHYSICAL_WORD_WIDTH:
+            a_bits, b_bits = self._trim_sign_bits(a_bits), self._trim_sign_bits(b_bits)
+        # Signed native division can also serve wider outputs. Carry the
+        # quotient's actual sign into the extension when its magnitude
+        # is exactly 2**(op_w - 1).
+        context_width = min(width, PHYSICAL_WORD_WIDTH) if signed else width
+        op_w = max(len(a_bits), len(b_bits), context_width)
+        if op_w > PHYSICAL_WORD_WIDTH:
+            # Retain one extra sign bit if the output can represent
+            # MIN / -1 without signed overflow.
+            if signed and width > op_w:
+                op_w += 1
+            a = self.resolve_value(a_bits, op_w, signed=signed)
+            b = self.resolve_value(b_bits, op_w, signed=signed)
+            res = self._wide_divmod(a, b, signed, quotient)
+            return self._resize_value(res, width, signed=signed)
+        a = self.resolve_bits(a_bits, op_w, signed=signed)
+        b = self.resolve_bits(b_bits, op_w, signed=signed)
+        if signed:
+            sa = self.g.slice(a, op_w - 1, 1)
+            sb = self.g.slice(b, op_w - 1, 1)
+            abs_a = self.g.mux(sa, a, self.g.neg(a, op_w), bits=op_w)
+            abs_b = self.g.mux(sb, b, self.g.neg(b, op_w), bits=op_w)
+            if quotient:
+                q = self.g.div(abs_a, abs_b, op_w)
+                q_neg = self.g.xor1(sa, sb)
+                res = self.g.mux(q_neg, q, self.g.neg(q, op_w), bits=op_w)
+                if width > op_w:
+                    overflow = self.g.and1(
+                        self.g.eq(a, self.g.const(1 << (op_w - 1), op_w), op_w),
+                        self.g.eq(b, self.g.const(-1, op_w), op_w),
+                    )
+                    sign = self.g.and1(
+                        self.g.slice(res, op_w - 1, 1), self.g.not1(overflow),
+                    )
+                    value = WideValue.from_signals(((res, op_w), (sign, 1)))
+                else:
+                    value = WideValue.from_signals(((res, op_w),))
+            else:
+                r = self.g.mod(abs_a, abs_b, op_w)
+                res = self.g.mux(sa, r, self.g.neg(r, op_w), bits=op_w)
+                value = WideValue.from_signals(((res, op_w),))
+        else:
+            res = self.g.div(a, b, op_w) if quotient else self.g.mod(a, b, op_w)
+            value = WideValue.from_signals(((res, op_w),))
+        out = self._resize_value(value, width, signed=signed)
+        if width <= PHYSICAL_WORD_WIDTH:
+            return materialize_range(self.g, out, 0, width, cache=self._wide_materialize_cache)
+        return out
 
     def _static_shift(self, value, distance, fill):
         width = value.width
@@ -1556,57 +1638,9 @@ class YosysToTCMapper:
                 b = self.resolve_bits(conns["B"], y_w, signed=b_signed)
                 out = self.g.mul(a, b, y_w)
         elif ctype in ("$div", "$mod"):
-            signed = a_signed and b_signed
-            a_bits, b_bits = conns["A"], conns["B"]
-            if signed and max(len(a_bits), len(b_bits), y_w) > PHYSICAL_WORD_WIDTH:
-                a_bits, b_bits = self._trim_sign_bits(a_bits), self._trim_sign_bits(b_bits)
-            # Signed native division can also serve wider outputs. Carry the
-            # quotient's actual sign into the extension when its magnitude
-            # is exactly 2**(op_w - 1).
-            context_width = min(y_w, PHYSICAL_WORD_WIDTH) if signed else y_w
-            op_w = max(len(a_bits), len(b_bits), context_width)
-            if op_w > PHYSICAL_WORD_WIDTH:
-                # Retain one extra sign bit if the output can represent
-                # MIN / -1 without signed overflow.
-                if signed and y_w > op_w:
-                    op_w += 1
-                a = self.resolve_value(a_bits, op_w, signed=signed)
-                b = self.resolve_value(b_bits, op_w, signed=signed)
-                res = self._wide_divmod(a, b, signed, quotient=ctype == "$div")
-                out = self._resize_value(res, y_w, signed=signed)
-            else:
-                a = self.resolve_bits(a_bits, op_w, signed=signed)
-                b = self.resolve_bits(b_bits, op_w, signed=signed)
-                if signed:
-                    sa = self.g.slice(a, op_w - 1, 1)
-                    sb = self.g.slice(b, op_w - 1, 1)
-                    abs_a = self.g.mux(sa, a, self.g.neg(a, op_w), bits=op_w)
-                    abs_b = self.g.mux(sb, b, self.g.neg(b, op_w), bits=op_w)
-                    if ctype == "$div":
-                        q = self.g.div(abs_a, abs_b, op_w)
-                        q_neg = self.g.xor1(sa, sb)
-                        res = self.g.mux(q_neg, q, self.g.neg(q, op_w), bits=op_w)
-                        if y_w > op_w:
-                            overflow = self.g.and1(
-                                self.g.eq(a, self.g.const(1 << (op_w - 1), op_w), op_w),
-                                self.g.eq(b, self.g.const(-1, op_w), op_w),
-                            )
-                            sign = self.g.and1(
-                                self.g.slice(res, op_w - 1, 1), self.g.not1(overflow),
-                            )
-                            value = WideValue.from_signals(((res, op_w), (sign, 1)))
-                        else:
-                            value = WideValue.from_signals(((res, op_w),))
-                    else:
-                        r = self.g.mod(abs_a, abs_b, op_w)
-                        res = self.g.mux(sa, r, self.g.neg(r, op_w), bits=op_w)
-                        value = WideValue.from_signals(((res, op_w),))
-                else:
-                    res = self.g.div(a, b, op_w) if ctype == "$div" else self.g.mod(a, b, op_w)
-                    value = WideValue.from_signals(((res, op_w),))
-                out = self._resize_value(value, y_w, signed=signed)
-                if y_w <= PHYSICAL_WORD_WIDTH:
-                    out = materialize_range(self.g, out, 0, y_w, cache=self._wide_materialize_cache)
+            out = self._map_divmod(
+                conns["A"], conns["B"], y_w, signed=a_signed and b_signed, quotient=ctype == "$div",
+            )
 
         # --- Bitwise (with Rotate Idiom Detection on $or!) ---
         elif ctype == "$and":

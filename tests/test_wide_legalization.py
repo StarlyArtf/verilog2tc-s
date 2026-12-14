@@ -89,6 +89,46 @@ class WideLegalizationTests(unittest.TestCase):
                     graph.validate_physical_widths()["maximum_physical_width"], 64,
                 )
 
+    def test_unsigned_power_of_two_divisor_uses_slices(self):
+        # Keep the actual div/mod cells so this exercises the mapper even
+        # when Yosys would lower the same Verilog to a shift before mapping.
+        a = list(range(2, 131))
+        for shift, width in ((0, 129), (63, 64), (64, 129), (65, 65), (128, 65), (130, 129)):
+            with self.subTest(shift=shift, width=width):
+                b = ["0"] * shift + ["1"]
+                q = list(range(131, 131 + width))
+                r = list(range(131 + width, 131 + 2 * width))
+                design = {"modules": {"top": {
+                    "ports": {"a": {"direction": "input", "bits": a},
+                              "q": {"direction": "output", "bits": q},
+                              "r": {"direction": "output", "bits": r}},
+                    "cells": {"div": {"type": "$div", "connections": {"A": a, "B": b, "Y": q}},
+                              "mod": {"type": "$mod", "connections": {"A": a, "B": b, "Y": r}}},
+                }}}
+                graph, _ = map_yosys_to_tc(design, "top")
+                self.assertTrue({node["kind"] for node in graph.nodes} <= {
+                    "cc_input", "cc_output", "concatenator_2", "constant", "off", "static_indexer",
+                })
+                mask = (1 << width) - 1
+                for value in (0, (1 << 129) - 1, (1 << 128) | (1 << 64) | 5):
+                    self.assertEqual(graph.step_logical({"a": value})[0], {
+                        "q": (value >> shift) & mask,
+                        "r": (value % (1 << shift)) & mask,
+                    })
+
+    def test_word_borrow_reuse_reduces_128_bit_divider_size(self):
+        graph = map_hdl("""
+            module top(input [127:0] a, b, output [127:0] q);
+                assign q = a / b;
+            endmodule
+        """)
+        self.assertLess(len(graph.nodes), 1226)
+        rng = random.Random(128)
+        for index in range(1, 33):
+            a = rng.getrandbits(128)
+            b = rng.getrandbits(index * 4) or 1
+            self.assertEqual(graph.step_logical({"a": a, "b": b})[0], {"q": a // b})
+
     def test_wide_signed_mul_div_mod(self):
         width = 65
         mask = (1 << width) - 1
