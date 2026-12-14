@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from collections import Counter
 
 from .equivalence import verify_against_iverilog
+from .tc_cost import parse_level, select_layout
 from .tc_config_resolver import ConfigResolver, ResolvedConfig
 from .tc_layout_config import HIERARCHY_MODES, LAYOUT_MODES, LayoutConfig
 from .tc_layout_debug import write_debug
@@ -44,7 +45,7 @@ def compile_verilog_to_tc(
     pins: str | None = None,
     export_pins: str | None = None,
     reserve_tracks: bool = False,
-    opt_level: int = 2,
+    opt_level: int | str = 2,
 ) -> dict:
     if verbose:
         print(f"[1/4] Yosys word-level elaboration: {', '.join(verilog_files)}")
@@ -91,14 +92,28 @@ def compile_verilog_to_tc(
     try:
         if verbose:
             print(f"[3/4] {target} flat placement + {layout} routing + TC v16 validation...")
-        blob, stats = route_and_emit(
-            tc_ir, custom_id=custom_id,
-            description=description or f"Compiled from Verilog module {top} by verilog2tc",
-            verbose=verbose, layout=layout, config=layout_config, debug=debug,
-            topology_feedback=topology_feedback, fallback=fallback, target=target,
-            **({"reserve_tracks": True} if reserve_tracks else {}),
-            **({"locked_pins": locked_pins} if pins else {}),
-        )
+        def route(candidate):
+            trace = debug
+            if debug is not None and getattr(tc_ir, "layout_baseline", None) is not None:
+                trace = dict(debug, wide_report=candidate.wide_report)
+            blob, stats = route_and_emit(
+                candidate, custom_id=custom_id,
+                description=description or f"Compiled from Verilog module {top} by verilog2tc",
+                verbose=verbose, layout=layout, config=layout_config, debug=trace,
+                topology_feedback=topology_feedback, fallback=fallback, target=target,
+                **({"reserve_tracks": True} if reserve_tracks else {}),
+                **({"locked_pins": locked_pins} if pins else {}),
+            )
+            return blob, stats, trace
+
+        tc_ir, blob, stats, debug = select_layout(tc_ir, route)
+        if verbose and "layouts" in tc_ir.optimizer_report:
+            print(f"      Cost selection: {tc_ir.optimizer_report['selected']} "
+                  f"({tc_ir.optimizer_report['search']['profile']}, {len(tc_ir.nodes)} nodes)")
+        kind_counts = Counter(n["kind"] for n in tc_ir.nodes if n["kind"] != DECODER_PIN)
+        if diagnostics is not None:
+            (diagnostics / "optimizer.json").write_text(
+                json.dumps(tc_ir.optimizer_report, indent=2) + "\n", encoding="utf-8")
         stats["hierarchy"] = "flat"
         if target == "architecture" or "sram" in kind_counts or "sram_bank" in kind_counts:
             from .tc_binary import parse_circuit_bytes
@@ -193,8 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-d", "--desc", default="", help="Custom component description in Turing Complete")
     ap.add_argument("-v", "--verify", action="store_true", help="Verify equivalence against Icarus Verilog")
     ap.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
-    ap.add_argument("-O", "--opt-level", type=int, choices=(0, 1, 2), default=2,
-                    help="TC optimization: 0 baseline, 1 local simplification, 2 global sharing and wide slices")
+    ap.add_argument("-O", "--opt-level", type=parse_level, choices=(0, 1, 2, 3, "s", "fast"), default=2,
+                    help="TC optimization: 0 baseline, 1 local simplification, 2 global (default), 3 balanced search, s size, fast estimated simulation work")
     ap.add_argument("-l", "--layout", choices=LAYOUT_MODES, default="auto",
                     help="Placement and routing strategy (default: auto). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Blackbox packs for area with external I/O rails. Experimental blackbox-extreme ignores component bodies.")
     ap.add_argument("--fallback", choices=("strict", "local", "adaptive"),

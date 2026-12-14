@@ -2,6 +2,8 @@
 from collections import Counter
 from dataclasses import replace
 
+from .tc_cost import PROFILES, measure, parse_level, score
+from .tc_egraph import SearchPass
 from .tc_boolean import BooleanPass
 from .tc_control import ControlPass
 from .tc_logic import LogicTrees, known_bits, logic_depth, simplify_known
@@ -11,9 +13,9 @@ from .tc_wide import PHYSICAL_WORD_WIDTH as WORD
 
 class TCOptimizer:
     def __init__(self, level=2):
-        if level not in (0, 1, 2):
-            raise ValueError("TC optimization level must be 0, 1 or 2")
-        self.level = level
+        self.requested = parse_level(level)
+        self.profile = PROFILES.get(self.requested)
+        self.level = 2 if self.profile else self.requested
         self.counts = Counter()
         self.selects = {}
 
@@ -138,9 +140,39 @@ class TCOptimizer:
         graph.optimizer_report = dict(level=self.level, rounds=passes, rewrites=dict(self.counts),
                                       depth_before=depth, depth_final=logic_depth(graph), register_files=files,
                                       after_lowering=before, final=len(graph.nodes))
+        graph.optimizer_report["cost"] = measure(graph)
+        if self.profile:
+            graph = self._search(graph)
         return graph
 
-    def _round(self, g, *, balance=False, boolean=False):
+    def _search(self, baseline):
+        graph = baseline
+        original = baseline.optimizer_report["cost"]
+        best = score(original, self.profile)
+        stats = Counter()
+        trials = []
+        for _ in range(3):
+            # Each speculative rewrite owns its node lists and lowering metadata.
+            candidate, changed = self._round(graph.prune_unused(), search=stats)
+            if not changed:
+                break
+            metrics = measure(candidate)
+            key = score(metrics, self.profile)
+            trials.append(dict(metrics=metrics, score=key, accepted=key < best))
+            if key >= best:
+                break
+            graph, best = candidate, key
+        info = dict(profile=self.profile, baseline=original, trials=trials,
+                    metrics=measure(graph), **stats)
+        if graph is not baseline:
+            graph.layout_baseline = baseline
+        graph.optimizer_report = dict(baseline.optimizer_report, level=self.requested,
+                                      search=info, final=len(graph.nodes), depth_final=logic_depth(graph),
+                                      cost=info["metrics"],
+                                      selected="O2" if graph is baseline else "search")
+        return graph
+
+    def _round(self, g, *, balance=False, boolean=False, search=None):
         uses = Counter(src for node in g.nodes for src in node["inputs"])
         aliases = {}
         # Only nodes interned by TCNetlist._comb are pure. Registers, RAM,
@@ -153,10 +185,11 @@ class TCOptimizer:
         order = {}
         original_size = len(g.nodes)
         topo = g.topo_order()
-        facts = known_bits(g, topo) if self.level == 2 and not (balance or boolean) else None
+        facts = known_bits(g, topo) if self.level == 2 and not (balance or boolean or search is not None) else None
         control = ControlPass(g, topo, pure, grouped, uses, self.counts, facts) if facts else None
         trees = LogicTrees(g, pure, grouped, uses, self.counts) if balance else None
         logic = BooleanPass(g, pure, grouped, uses, self.counts) if boolean else None
+        explorer = SearchPass(g, pure, grouped, uses, self.profile, search) if search is not None else None
         for i in topo:
             if i not in pure:
                 if trees:
@@ -168,7 +201,9 @@ class TCOptimizer:
             protected = i in grouped or any(g.nodes[src]["kind"].startswith("switch_") for src in args)
             out = None
             if not protected:
-                if logic:
+                if explorer:
+                    out = explorer.rewrite(i, args, aliases)
+                elif logic:
                     out = logic.rewrite(i, args, aliases)
                 elif trees:
                     out = trees.rewrite(i, aliases)

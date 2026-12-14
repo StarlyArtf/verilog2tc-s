@@ -1626,7 +1626,7 @@ class YosysToTCMapper:
 def map_yosys_to_tc(
     yosys_json: dict,
     top_module: str,
-    *, opt_level: int = 2,
+    *, opt_level: int | str = 2,
 ) -> tuple[TCNetlist, set[str]]:
     """Convert Yosys JSON top module into a pruned, loop-free TCNetlist + set of stripped clock ports."""
     mod_def = yosys_json["modules"][top_module]

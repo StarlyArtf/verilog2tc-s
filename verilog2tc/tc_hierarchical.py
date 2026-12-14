@@ -183,7 +183,7 @@ def expand_hierarchy(root: Module) -> TCNetlist:
 
 def export_hierarchy(design: dict, top: str, output: Path, name: str,
                      config: LayoutConfig | None = None, *, top_kind: str = "foundry",
-                     layout_mode: str = "auto", opt_level: int = 2) -> Export:
+                     layout_mode: str = "auto", opt_level: int | str = 2) -> Export:
     """Export one definition per elaborated variant and a board or placeable root."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         raise ValueError("Hierarchy name must use letters, digits, underscores or hyphens")
