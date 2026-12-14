@@ -780,6 +780,27 @@ def plan_products(graph, nets, recognition=None):
     for src, net in nets.items():
         edges[unit[parts[src]]].extend(unit[parts[p.node]] for p in net.sinks)
     cycle = {i: group for group, nodes in enumerate(strongly_connected(edges)) for i in nodes}
+    # A fetch can feed the address of another asynchronous port on the
+    # same RAM. Contracting those distinct ports creates a scheduling cycle
+    # even after clocked feedback has been removed. Cut only read taps
+    # in the residual SCC for placement. Physical nets remain intact.
+    def clocked(src, dst, pin):
+        return (src in cycle and cycle[src] == cycle.get(dst)
+                and latched_input(graph.nodes[pin.node], pin.index))
+
+    residual = {}
+    if cycle and any(n["kind"] == "sram_bank" and n["settings"][1] > 1 for n in graph.nodes):
+        forward_edges = [[] for _ in graph.nodes]
+        for src, net in nets.items():
+            u = unit[parts[src]]
+            for pin in net.sinks:
+                v = unit[parts[pin.node]]
+                if not clocked(u, v, pin):
+                    forward_edges[u].append(v)
+        residual = {i: group for group, nodes in enumerate(strongly_connected(forward_edges))
+                    for i in nodes}
+    if residual:
+        graph.topo_order()  # Reject real combinational cycles before cutting taps.
     children = {i: set() for i in unit.values()}
     incoming, outgoing = defaultdict(list), defaultdict(list)
     products = []
@@ -790,8 +811,10 @@ def plan_products(graph, nets, recognition=None):
         for p in net.sinks:
             dst = parts[p.node]
             offset = shapes[p.node].inputs[p.index][1]
-            back = (unit[driver] in cycle and cycle[unit[driver]] == cycle.get(unit[dst])
-                    and latched_input(graph.nodes[p.node], p.index))
+            u, v = unit[driver], unit[dst]
+            back = clocked(u, v, p) or (
+                u in residual and residual[u] == residual.get(v)
+                and graph.nodes[p.node]["kind"] == "sram_read")
             taps.append((dst, offset, back))
             if not back:
                 children[unit[driver]].add(unit[dst])
@@ -930,6 +953,27 @@ def _tap_order(graph, plan, stages, gap, variant):
     return y
 
 
+def ram_clearance(graph, positions, gap=3):
+    """Keep through routes off RAM edges. Leave port rows open for pin escapes."""
+    blocked = set()
+    for node in graph.nodes:
+        kind = node["kind"]
+        if kind not in ("sram", "sram_bank"):
+            continue
+        x, y = positions[node["id"]]
+        reads, writes = (1, 1) if kind == "sram" else node["settings"][1:3]
+        top = -8 - 2*reads - 3*writes
+        for dy in range(top-gap, 9+gap):
+            for dx in range(-14-gap, 15+gap):
+                if top <= dy < -8 and dx < -14:
+                    continue  # enable, address and data inputs
+                if top <= dy < top + 2*reads and dx > 14 and (dy-top) % 2 == 0:
+                    continue  # load output
+                if not (-14 <= dx <= 14 and top <= dy <= 8):
+                    blocked.add((x+dx, y+dy))
+    return blocked
+
+
 def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
     from .tc_route import MazeRouter
     checkpoint()
@@ -1035,6 +1079,7 @@ def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
         tracks[src] = SchematicTrack(src, kind, not horizontal, coordinate,
                                      start, end, ())
     router = MazeRouter(graph, positions, config=config, nets=nets, rotations=rotations, tracks=tracks)
+    router.body.update(ram_clearance(graph, positions) - router.pin_net.keys())
     if transport_policy == "cost":
         configure_trees(router, [src for src, t in plan.transports.items()
                                  if t.kind == "hierarchical_tree"], gap, horizontal)

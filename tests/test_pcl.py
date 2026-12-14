@@ -7,7 +7,7 @@ from verilog2tc.tc_ir import TCNetlist
 from verilog2tc.tc_route import route_and_emit
 from verilog2tc.tc_config_resolver import ConfigResolver
 from verilog2tc.tc_pcl import (
-    Product, _choose_transport, _cross_penalty, _normalize_segments,
+    Product, ram_clearance, _choose_transport, _cross_penalty, _normalize_segments,
     _geometry_pair_count, _v1_refine_order, configure_trees, _pair_intersections, _segments_cross, _spacing, plan_products,
 )
 from verilog2tc.tc_topology import analyze_nets
@@ -46,6 +46,26 @@ class PclTests(unittest.TestCase):
         self.assertIn("pin_escape_failures", diagnostics)
         self.assertLessEqual(len(diagnostics["top10_astar_nets"]), 10)
         return board, trace
+
+    def test_dependent_reads_of_one_ram(self):
+        # Instruction fetch feeds the address of a different load port.
+        g = TCNetlist("unified")
+        en = g.const(1, 1)
+        pc = g.cc_input(32, "pc")
+        ram = g._add("sram_bank", 32, [], [65536, 2, 0])
+        fetch = g._add("sram_read", 32, [en, pc], [1])
+        data = g._add("sram_read", 32, [], [2])
+        addr = g.add(fetch, g.const(4, 32), 32)
+        g.nodes[data]["inputs"] = [en, addr]
+        g.cc_output(data, 32, "value")
+        g.topo_order()
+        plan = plan_products(g, analyze_nets(g))
+        self.assertLess(plan.rank[ram], plan.rank[addr])
+        product = next(p for p in plan.products if p.source == addr)
+        self.assertTrue(any(dst == ram and back for dst, _, back in product.taps))
+        g.nodes[addr]["inputs"][0] = data
+        with self.assertRaisesRegex(ValueError, "Combinational loop"):
+            plan_products(g, analyze_nets(g))
 
     def test_intermediate_trunk(self):
         g = TCNetlist("shared")
@@ -227,6 +247,15 @@ class PclTests(unittest.TestCase):
                 self.assertEqual(trace["direction"], "right")
                 parts = board["components"]
                 ram, = [c for c in parts if c["kind"] == "ram"]
+                from verilog2tc.tc_route import MazeRouter
+                owner, = [n for n in graph.nodes if n["kind"] in ("sram", "sram_bank")]
+                keep = ram_clearance(graph, {owner["id"]: ram["pos"]})
+                x, y = ram["pos"]
+                self.assertIn((x+15, y+8), keep)
+                self.assertIn((x, y+9), keep)
+                for wire in board["wires"]:
+                    for a, b in zip(wire["points"], wire["points"][1:]):
+                        self.assertTrue(keep.isdisjoint(MazeRouter._walk(a, b)))
                 for c in parts:
                     if c["kind"] in ("load_port", "store_port"):
                         self.assertEqual(c["pos"][0], ram["pos"][0])
