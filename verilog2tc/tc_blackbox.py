@@ -152,7 +152,7 @@ def _sealed(router, live):
 @timed("placement")
 def _pack_pins(graph, recognition, config, pitch, consumer_order):
     """Stack overlapping blocks by pin coordinates, keeping each rigid group intact."""
-    from .tc_geometry import layout_footprint
+    from .tc_geometry import auxiliary_pins, layout_footprint
 
     blocks = list(_blocks(graph, recognition, config, (0, 0), consumer_order))
     inputs, outputs = (port_order(graph.nodes, kind) for kind in ("cc_input", "cc_output"))
@@ -172,6 +172,7 @@ def _pack_pins(graph, recognition, config, pitch, consumer_order):
             shape = layout_footprint(graph.nodes[i]["kind"], anchor)
             pins.update(shape.inputs)
             pins.update(shape.outputs)
+            pins.update(auxiliary_pins(graph.nodes[i]["kind"], anchor))
         # A collision advances the trial by one cell, not by a body width.
         while True:
             if y+h > limit:

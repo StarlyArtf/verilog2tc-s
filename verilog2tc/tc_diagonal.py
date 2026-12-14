@@ -1,7 +1,7 @@
 """Blackbox octilinear connections with electrically transparent bends."""
 from collections import Counter, defaultdict
 
-from .tc_geometry import cleanup_wires, footprint
+from .tc_geometry import auxiliary_pins, cleanup_wires, footprint
 from .tc_search_budget import checkpoint, timed
 
 
@@ -113,8 +113,7 @@ def shortcuts(graph, positions, wires, *, ignore_bodies=False):
     pins, body = set(), set()
     for n in graph.nodes:
         shape = footprint(n["kind"], positions[n["id"]])
-        if not ignore_bodies:
-            body.update(shape.body)
+        body.update(auxiliary_pins(n["kind"], positions[n["id"]]) if ignore_bodies else shape.body)
         pins.update(shape.inputs)
         pins.update(shape.outputs)
     wires = cleanup_wires(wires, pins)

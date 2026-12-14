@@ -2,7 +2,7 @@
 from collections import defaultdict
 from heapq import heapify, heappop, heappush
 
-from .tc_geometry import IO_CELL_SIZE, footprint
+from .tc_geometry import IO_CELL_SIZE, auxiliary_pins, footprint
 from .tc_layout_invariants import PORT_KINDS
 from .tc_regions import RIGID, selected_regions
 from .tc_search_budget import checkpoint, timed
@@ -72,7 +72,7 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
         anchor = positions[node["id"]]
         kind = node["kind"]
         shape = footprint(kind, anchor)
-        body = () if ignore_bodies and kind not in PORT_KINDS else shape.body
+        body = auxiliary_pins(kind, anchor) if ignore_bodies and kind not in PORT_KINDS else shape.body
         points = (*body, *shape.inputs, *shape.outputs)
         for p in points:
             bind(anchor, p)

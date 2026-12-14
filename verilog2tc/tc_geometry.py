@@ -42,6 +42,11 @@ class Footprint:
         return (() if self.output is None else (self.output,)) + self.extra_outputs
 
 
+def auxiliary_pins(kind: str, anchor: Point, rotation: int = 0) -> frozenset[Point]:
+    """Electrical clearances survive even when ordinary body overlap is allowed."""
+    return frozenset(transform(p, anchor, rotation) for p in EXTRA_KEEPOUT.get(kind, ()))
+
+
 def footprint(kind: str, anchor: Point, rotation: int = 0) -> Footprint:
     check_point(anchor)
     if kind in {"ram", "load_port", "store_port"}:
@@ -110,11 +115,12 @@ def check_geometry(components: list[dict], wires: list[dict], *,
     for component, item in zip(components, footprints):
         for point in (*item.body, *item.inputs, *item.outputs):
             check_point(point)
-        if not ignore_bodies:
-            overlap = body.intersection(item.body)
-            if overlap:
-                raise GeometryError(f"Component footprint/keepout collision at {min(overlap)}")
-            body.update(item.body)
+        reserved = (auxiliary_pins(component["kind"], component["pos"], component.get("rot", 0))
+                    if ignore_bodies else item.body)
+        overlap = body.intersection(reserved)
+        if overlap:
+            raise GeometryError(f"Component footprint/keepout collision at {min(overlap)}")
+        body.update(reserved)
         if component["kind"] in ("cc_input", "cc_output"):
             x, y = component["pos"]
             cell = x // IO_CELL_SIZE, y // IO_CELL_SIZE

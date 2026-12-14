@@ -84,19 +84,19 @@ class MazeRouter:
         self.body: set[tuple[int, int]] = set()
         self.pin_net: dict[tuple[int, int], int] = {}
 
-        from .tc_geometry import layout_footprint
+        from .tc_geometry import auxiliary_pins, layout_footprint
         from .tc_primitives import wire_inputs
 
         self.footprints = {
             n["id"]: layout_footprint(n["kind"], positions[n["id"]], self.rotations.get(n["id"], 0))
             for n in g.nodes
         }
-        for shape in self.footprints.values():
-            if ignore_bodies:
-                continue
-            if self.body.intersection(shape.body):
+        for i, shape in self.footprints.items():
+            reserved = (auxiliary_pins(g.nodes[i]["kind"], positions[i], self.rotations.get(i, 0))
+                        if ignore_bodies else shape.body)
+            if self.body.intersection(reserved):
                 raise AssertionError("Component footprint collision")
-            self.body.update(shape.body)
+            self.body.update(reserved)
         for node in g.nodes:
             nid = node["id"]
             shape = self.footprints[nid]

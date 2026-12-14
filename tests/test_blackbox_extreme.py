@@ -10,6 +10,7 @@ from verilog2tc.tc_architecture import read_architecture
 from verilog2tc.tc_binary import parse_circuit_bytes
 from verilog2tc.tc_blackbox import check_boundary
 from verilog2tc.tc_geometry import GeometryError, check_geometry
+from verilog2tc.tc_ir import TCNetlist
 from verilog2tc.tc_route import route_and_emit
 from verilog2tc.tc_validation import validate_layout
 
@@ -57,6 +58,29 @@ class ExtremeTests(unittest.TestCase):
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         with self.assertRaisesRegex(AssertionError, "LVS"):
             validate_layout(g, dict(board, wires=[]), ignore_bodies=True)
+
+    def test_unused_carry_pins_remain_electrical_obstacles(self):
+        add = dict(kind="add", pos=(0, 0))
+        for rot, start, end in ((0, (0, -2), (0, -5)), (0, (-2, 2), (3, 2)),
+                                (1, (1, -1), (3, 1))):
+            wire = dict(start=start, end=end, points=[start, end])
+            with self.assertRaises(GeometryError):
+                check_geometry([dict(add, rot=rot)], [wire], allow_diagonal=True, ignore_bodies=True)
+        # The ordinary output of an ON component must not land on carry-in.
+        with self.assertRaises(GeometryError):
+            check_geometry([add, dict(kind="on", pos=(-1, -2))], [], ignore_bodies=True)
+        with self.assertRaises(GeometryError):
+            check_geometry([add, dict(add, pos=(0, 4))], [], ignore_bodies=True)
+
+    def test_packed_add_chain(self):
+        graph = TCNetlist()
+        x, y = graph.cc_input(8, "x"), graph.cc_input(8, "y")
+        for _ in range(4):
+            x = graph.add(x, y, 8)
+        graph.cc_output(x, 8, "sum")
+        blob, _ = route_and_emit(graph, layout="blackbox-extreme", verbose=False)
+        board = parse_circuit_bytes(blob, legacy_fallback=False)
+        validate_layout(graph, board, ignore_bodies=True)
 
     def test_architecture_requires_explicit_relaxation(self):
         g = chain()
