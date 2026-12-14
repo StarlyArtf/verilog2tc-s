@@ -1,4 +1,4 @@
-"""Only explicit extreme layout can pass through physical component bodies."""
+"""PCL-ex is the explicit pass-through layout backend."""
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,19 +8,19 @@ from tools.benchmark_topology_builtins import chain, register_bank, ripple
 from verilog2tc.cli import compile_verilog_to_tc
 from verilog2tc.tc_architecture import read_architecture
 from verilog2tc.tc_binary import parse_circuit_bytes
-from verilog2tc.tc_blackbox import check_boundary
+from verilog2tc.tc_pcl_ex import check_boundary
 from verilog2tc.tc_geometry import GeometryError, check_geometry
 from verilog2tc.tc_ir import TCNetlist
 from verilog2tc.tc_route import route_and_emit
 from verilog2tc.tc_validation import validate_layout
 
 
-class ExtremeTests(unittest.TestCase):
+class PclExTests(unittest.TestCase):
     def test_opt_in_only_and_smaller_real_board(self):
         for make in (chain, register_bank, ripple):
             with self.subTest(design=make.__name__):
                 g = make()
-                blob, stats = route_and_emit(g, layout="blackbox-extreme",
+                blob, stats = route_and_emit(g, layout="pcl-ex",
                                              fallback="adaptive", verbose=False)
                 board = parse_circuit_bytes(blob, legacy_fallback=False)
                 with self.assertRaises(GeometryError):
@@ -31,13 +31,10 @@ class ExtremeTests(unittest.TestCase):
                 self.assertGreater(metrics["body_contacts"]["overlapping_body_cells"], 0)
                 self.assertGreater(metrics["body_contacts"]["wire_cells_in_body"], 0)
                 self.assertEqual(metrics["mandatory_invariant_failures"], 0)
-                self.assertEqual(stats["search"]["selected_engine"], "blackbox-extreme")
+                self.assertEqual(stats["search"]["selected_engine"], "pcl-ex")
                 self.assertFalse(stats["search"]["whole_circuit_fallback"])
-                normal, baseline = route_and_emit(g, layout="blackbox", verbose=False)
-                validate_layout(g, parse_circuit_bytes(normal, legacy_fallback=False))
-                self.assertLess(stats["area"], baseline["area"])
 
-    def test_extreme_does_not_disable_electrical_or_port_constraints(self):
+    def test_pcl_ex_does_not_disable_electrical_or_port_constraints(self):
         def wire(a, b):
             return {"start": a, "end": b, "points": [a, b]}
         body = {"kind": "constant", "pos": (0, 0)}
@@ -54,7 +51,7 @@ class ExtremeTests(unittest.TestCase):
             with self.assertRaises(GeometryError):
                 check_geometry(parts, wires, ignore_bodies=True)
         g = chain()
-        blob, _ = route_and_emit(g, layout="blackbox-extreme", verbose=False)
+        blob, _ = route_and_emit(g, layout="pcl-ex", verbose=False)
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         with self.assertRaisesRegex(AssertionError, "LVS"):
             validate_layout(g, dict(board, wires=[]), ignore_bodies=True)
@@ -78,13 +75,29 @@ class ExtremeTests(unittest.TestCase):
         for _ in range(4):
             x = graph.add(x, y, 8)
         graph.cc_output(x, 8, "sum")
-        blob, _ = route_and_emit(graph, layout="blackbox-extreme", verbose=False)
+        blob, _ = route_and_emit(graph, layout="pcl-ex", verbose=False)
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         validate_layout(graph, board, ignore_bodies=True)
 
+    def test_large_flat_design_uses_pcl_guided_geometry(self):
+        graph = TCNetlist()
+        values = [graph.cc_input(1, f"x[{i}]") for i in range(8)]
+        for _ in range(32):
+            values = [graph.not1(value) for value in values]
+        for i, value in enumerate(values):
+            graph.cc_output(value, 1, f"y[{i}]")
+        blob, stats = route_and_emit(graph, layout="pcl-ex", verbose=False)
+        board = parse_circuit_bytes(blob, legacy_fallback=False)
+        geometry = validate_layout(graph, board, ignore_bodies=True)
+        check_boundary(board["components"], geometry.footprints, board["wires"])
+        trial = stats["search"]["packing"][0]
+        self.assertEqual(trial["fallback"], "pcl")
+        self.assertTrue(trial["routed"])
+        self.assertTrue(trial["ignore_component_bodies"])
+
     def test_architecture_requires_explicit_relaxation(self):
         g = chain()
-        blob, _ = route_and_emit(g, layout="blackbox-extreme", target="architecture", verbose=False)
+        blob, _ = route_and_emit(g, layout="pcl-ex", target="architecture", verbose=False)
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         with self.assertRaises(GeometryError):
             read_architecture(g, board)
@@ -97,7 +110,7 @@ class ExtremeTests(unittest.TestCase):
                               "assign y = ((a ^ b) + c) & (a | c); endmodule")
             for target in ("foundry", "architecture"):
                 folder = Path(tmp) / target
-                stats = compile_verilog_to_tc([str(source)], str(folder), layout="blackbox-extreme",
+                stats = compile_verilog_to_tc([str(source)], str(folder), layout="pcl-ex",
                                               target=target, layout_debug=True, verbose=False,
                                               verify=True, cycles=16)
                 self.assertEqual(stats["verification"]["cycles_verified"], 16)
@@ -105,3 +118,9 @@ class ExtremeTests(unittest.TestCase):
                 self.assertTrue(validation["ok"])
                 self.assertTrue(validation["ignore_component_bodies"])
                 self.assertEqual(validation["body_contacts"], stats["layout_metrics"]["body_contacts"])
+
+    def test_removed_blackbox_modes_are_rejected(self):
+        for mode in ("blackbox", "blackbox-extreme"):
+            with self.subTest(mode=mode):
+                with self.assertRaises(ValueError):
+                    route_and_emit(chain(), layout=mode, verbose=False)

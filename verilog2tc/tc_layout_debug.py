@@ -637,6 +637,6 @@ def write_debug(
     _json(directory / "layout_metrics.json", metrics)
     validation = {"ok": error is None, "error": error,
                   "rejected_candidates": debug.get("rejected", [])}
-    if debug.get("layout_mode") == "blackbox-extreme" or metrics.get("ignore_component_bodies"):
+    if debug.get("layout_mode") == "pcl-ex" or metrics.get("ignore_component_bodies"):
         validation.update(ignore_component_bodies=True, body_contacts=metrics.get("body_contacts"))
     _json(directory / "validation.json", validation)

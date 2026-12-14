@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
-LAYOUT_MODES = ("auto", "channels", "pcl", "topology", "maze", "blackbox", "blackbox-extreme")
+LAYOUT_MODES = ("auto", "channels", "pcl", "topology", "maze", "pcl-ex")
 HIERARCHY_MODES = ("auto", "channels", "topology")
 
 

@@ -974,7 +974,8 @@ def ram_clearance(graph, positions, gap=3):
     return blocked
 
 
-def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
+def route_products(graph, nets, config, plan, variant, transport_policy="cost", *,
+                   ignore_bodies=False):
     from .tc_route import MazeRouter
     checkpoint()
     columns = defaultdict(list)
@@ -1078,8 +1079,10 @@ def route_products(graph, nets, config, plan, variant, transport_policy="cost"):
         kind = "PCL Fanout" if len(nets[src].sinks) >= HIGH_FANOUT else "Shared Trunk"
         tracks[src] = SchematicTrack(src, kind, not horizontal, coordinate,
                                      start, end, ())
-    router = MazeRouter(graph, positions, config=config, nets=nets, rotations=rotations, tracks=tracks)
-    router.body.update(ram_clearance(graph, positions) - router.pin_net.keys())
+    router = MazeRouter(graph, positions, config=config, nets=nets, rotations=rotations,
+                        tracks=tracks, ignore_bodies=ignore_bodies)
+    if not ignore_bodies:
+        router.body.update(ram_clearance(graph, positions) - router.pin_net.keys())
     if transport_policy == "cost":
         configure_trees(router, [src for src, t in plan.transports.items()
                                  if t.kind == "hierarchical_tree"], gap, horizontal)

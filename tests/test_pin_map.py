@@ -112,8 +112,7 @@ class PinMapTests(unittest.TestCase):
     def test_preplanned_rows_all_backends(self):
         pins = {name: dict(direction="input" if name != "y" else "output", bits=1, slot=slot)
                 for name, slot in zip("aby", [[-1, 2], [-1, -1], [1, 1]])}
-        for mode in ("auto", "pcl", "maze", "channels", "topology",
-                     "blackbox", "blackbox-extreme"):
+        for mode in ("auto", "pcl", "maze", "channels", "topology", "pcl-ex"):
             with self.subTest(mode=mode):
                 config = ConfigResolver.resolve(mode=mode, cli_overrides={"effort": "fast"}).config
                 debug = {}

@@ -136,7 +136,7 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
         u, v = root(a), root(b)
         if u != v:
             if slack < 0:
-                raise ValueError("Invalid blackbox separation before compaction")
+                raise ValueError("Invalid PCL-ex separation before compaction")
             edges[u][v] = min(slack, edges[u].get(v, slack))
 
     for row in rows.values():

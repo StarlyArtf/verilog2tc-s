@@ -1,4 +1,4 @@
-"""Area-first placement and external pin guarantees on the emitted v16 board."""
+"""PCL-ex packing, compaction and external pin guarantees."""
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -6,7 +6,7 @@ from unittest.mock import patch
 from tools.benchmark_topology_builtins import chain, mux8, register_bank, ripple
 from verilog2tc.tc_architecture import read_architecture
 from verilog2tc.tc_binary import parse_circuit_bytes
-from verilog2tc.tc_blackbox import check_boundary
+from verilog2tc.tc_pcl_ex import check_boundary
 from verilog2tc.tc_ir import TCNetlist
 from verilog2tc.tc_route import MazeRouter, RoutingFailure, route_and_emit
 from verilog2tc.tc_validation import validate_layout
@@ -18,27 +18,27 @@ def inverter():
     return g
 
 
-class BlackboxTests(unittest.TestCase):
+class PclExBehaviorTests(unittest.TestCase):
     def emit(self, g, target="foundry"):
-        blob, stats = route_and_emit(g, layout="blackbox", target=target, verbose=False)
+        blob, stats = route_and_emit(g, layout="pcl-ex", target=target, verbose=False)
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         search = stats["search"]
-        self.assertEqual(search["selected_engine"], "blackbox")
+        self.assertEqual(search["selected_engine"], "pcl-ex")
         self.assertFalse(search["whole_circuit_fallback"])
         trials = search["packing"]
         self.assertTrue(trials[-1]["routed"])
         self.assertTrue(all(not t["routed"] and t["failed"] for t in trials[:-1]))
         if target == "architecture":
-            read_architecture(g, board)
+            read_architecture(g, board, ignore_bodies=True)
         else:
-            geometry = validate_layout(g, board)
+            geometry = validate_layout(g, board, ignore_bodies=True)
             check_boundary(board["components"], geometry.footprints, board["wires"])
         return board, stats
 
     def test_contact_and_stop_at_first_success(self):
         board, stats = self.emit(inverter())
         self.assertEqual(len(stats["search"]["packing"]), 1)
-        self.assertEqual(stats["search"]["packing"][0]["gap"], (0, 0))
+        self.assertEqual(stats["search"]["packing"][0]["pin_pitch"], (1, 1))
         self.assertTrue(all(len(w["points"]) == 2 for w in board["wires"]))
         self.assertEqual(stats["width"], 16)
         self.assertEqual(stats["height"], 5)
@@ -94,19 +94,21 @@ class BlackboxTests(unittest.TestCase):
             g.cc_output(src, 1, f"y{i}")
         self.emit(g)
 
-    def test_alu_consumer_order_before_wide_channels(self):
+    def test_alu_consumer_pitch_before_wide_channels(self):
         from verilog2tc.tech_map import map_yosys_to_tc
         from verilog2tc.yosys_frontend import run_yosys_to_json
         source = str(Path(__file__).with_name("test_alu.v"))
         g, _ = map_yosys_to_tc(*run_yosys_to_json([source], "full_alu"))
         _, stats = self.emit(g)
         trials = stats["search"]["packing"]
-        self.assertEqual(trials[0]["order"], "source")
-        # Shift-based rotates change congestion. Consumer packing must
-        # still be tried before widening even when a later trial wins.
-        first_consumer = next(i for i, t in enumerate(trials) if t["order"] == "consumer")
-        self.assertEqual(trials[first_consumer]["gap"], (3, 2))
-        self.assertFalse(any(max(t["gap"]) >= 5 for t in trials[:first_consumer]))
+        self.assertEqual(trials[0]["order"], "consumer")
+        self.assertEqual([t["pin_pitch"] for t in trials[:4]],
+                         [(1, 1), (2, 2), (3, 2), (4, 3)])
+        first_column = next(i for i, t in enumerate(trials) if "gap" in t)
+        self.assertEqual(trials[first_column]["gap"], (2, 1))
+        self.assertFalse(any(
+            max(t.get("gap", t.get("pin_pitch"))) >= 5 for t in trials[:first_column]
+        ))
         _, maze = route_and_emit(g, layout="maze", verbose=False)
         self.assertLess(stats["area"], maze["area"])
 
@@ -124,7 +126,7 @@ class BlackboxTests(unittest.TestCase):
         def collision(graph, recognition, pos, wires, axes, *, ignore_bodies=False):
             return dict.fromkeys(pos, (0, 0)), wires
 
-        with patch("verilog2tc.tc_blackbox_compaction.compact", collision):
+        with patch("verilog2tc.tc_pcl_ex_compaction.compact", collision):
             _, stats = self.emit(chain())
         search = stats["search"]
         self.assertIsNone(search["compaction_order"])
@@ -139,5 +141,5 @@ class BlackboxTests(unittest.TestCase):
             g.cc_output(src, 1, f"z{i}")
         with patch.object(MazeRouter, "route_all") as route:
             with self.assertRaisesRegex(RoutingFailure, "overflow"):
-                route_and_emit(g, layout="blackbox", fallback="adaptive", verbose=False)
+                route_and_emit(g, layout="pcl-ex", fallback="adaptive", verbose=False)
             route.assert_not_called()

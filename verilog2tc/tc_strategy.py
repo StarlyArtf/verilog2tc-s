@@ -76,10 +76,14 @@ def search_plan(graph, recognition, config, mode, fallback):
             "Producer-Consumer Layout trunks and ordered taps",
             features,
         )
-    if mode in {"blackbox", "blackbox-extreme"}:
+    if mode == "pcl-ex":
         if any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes):
-            raise ValueError("Blackbox cannot pack native SRAM stacks. Use channels.")
-        return SearchPlan((mode,), 1, "area-first packing with fixed peripheral ports", features)
+            raise ValueError("PCL-ex cannot pack native SRAM stacks. Use channels.")
+        return SearchPlan(
+            (mode,), 1,
+            "PCL-guided area-first packing with pass-through routing",
+            features,
+        )
     if any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes):
         if any(n["kind"] == DECODER_PIN for n in graph.nodes):
             raise ValueError("Native RAM and fused multi-output decoders cannot share a channel plan")

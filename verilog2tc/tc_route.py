@@ -1098,7 +1098,7 @@ def _select_candidates(candidates: list[Candidate], layout: str) -> list[Candida
     def mandatory(candidate):
         return candidate.metrics.get("mandatory_invariant_failures", 0)
 
-    if layout in {"blackbox", "blackbox-extreme"}:
+    if layout == "pcl-ex":
         return sorted(candidates, key=lambda c: (
             mandatory(c), c.metrics["area"], c.metrics["wire_length"], c.score))
     if layout == "topology":
@@ -1322,7 +1322,7 @@ def route_and_emit(
         report["local_portfolio"] = stats["local_portfolio"]
     if "packing" in trial:
         report["packing"] = trial["packing"]
-        report["ignore_component_bodies"] = engine == "blackbox-extreme"
+        report["ignore_component_bodies"] = engine == "pcl-ex"
         report["compaction_order"] = trial["trace"].get("cut_order")
     stats["search"] = report
     report["unit_trials"] = trial.get("unit_trials", [])
@@ -1364,7 +1364,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
 
     from .tc_architecture import read_architecture, test_device
     target = config.canvas_target
-    extreme = layout == "blackbox-extreme"
+    pass_through = layout == "pcl-ex"
 
     def export_shapes(parts):
         if target == "architecture":
@@ -1393,7 +1393,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             trace = dict(trace, pin_frame=((dx, dy), dl, dr))
         else:
             center_offset(physical["components"], box, target=target)
-        geometry = validate_layout(g, physical, ignore_bodies=extreme)
+        geometry = validate_layout(g, physical, ignore_bodies=pass_through)
         logical = layout_components(g, physical["components"])
         if logical != board["components"] and any(
             decoded["pos"] != supplied["pos"] or decoded["rot"] != supplied["rot"]
@@ -1411,8 +1411,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         if layout == "topology" and trace.get("topology") is not None:
             from .tc_layout_invariants import check_port_boundaries
             check_port_boundaries(board["components"], geometry.footprints, gaps=(2, 2))
-        if layout in {"blackbox", "blackbox-extreme"}:
-            from .tc_blackbox import check_boundary
+        if layout == "pcl-ex":
+            from .tc_pcl_ex import check_boundary
             check_boundary(board["components"], geometry.footprints, wires)
         metrics = evaluate_layout(board, g, geometry, nets, trace.get("channels"))
         width, height = dimensions(box)
@@ -1497,12 +1497,14 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                                  "code": failure_code(error, "routing")})
             requested["placement_seconds"] = time.perf_counter() - begin
 
-        if layout in {"blackbox", "blackbox-extreme"}:
-            from .tc_blackbox import pack_and_route
+        if layout == "pcl-ex":
+            from .tc_pcl_ex import pack_and_route
             begin = time.perf_counter()
             attempts = requested["packing"] = []
-            positions, wires = pack_and_route(g, recognition, config, nets, attempts, verbose, extreme=extreme)
-            from .tc_blackbox_compaction import compact
+            positions, wires = pack_and_route(
+                g, recognition, config, nets, attempts, verbose,
+            )
+            from .tc_pcl_ex_compaction import compact
             base = evaluate(layout, positions, wires, {"packing": attempts},
                             time.perf_counter() - begin)
             candidates.append(base)
@@ -1515,7 +1517,9 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 cuts.append(entry)
                 try:
                     axes = ["xy".index(axis) for axis in order]
-                    pos, paths = compact(g, recognition, positions, wires, axes, ignore_bodies=extreme)
+                    pos, paths = compact(
+                        g, recognition, positions, wires, axes, ignore_bodies=True,
+                    )
                     trial = evaluate(layout, pos, paths, {"packing": attempts, "cut_order": order},
                                      time.perf_counter() - begin)
                 except (ValueError, AssertionError, RuntimeError) as error:
@@ -1530,7 +1534,9 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             chosen = _select_candidates(candidates, layout)[0]
             begin = time.perf_counter()
             try:
-                paths = shortcuts(g, chosen.positions, chosen.circuit["wires"], ignore_bodies=extreme)
+                paths = shortcuts(
+                    g, chosen.positions, chosen.circuit["wires"], ignore_bodies=True,
+                )
                 diagonal = evaluate(layout, chosen.positions, paths,
                                     {**chosen.trace, "shortcuts": True}, time.perf_counter()-begin)
                 if diagonal.metrics["diagonal_steps"]:
@@ -1815,7 +1821,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             devices = [test_device(c, keep_pin=True) for c in parsed["components"]]
             blob = serialize_circuit_v16(hdr, devices, parsed["wires"])
             parsed = decode_ram(parse_circuit_bytes(blob, legacy_fallback=False))
-            if extreme:
+            if pass_through:
                 _, geometry = read_architecture(g, parsed, ignore_bodies=True)
             else:
                 _, geometry = read_architecture(g, parsed)
@@ -1866,7 +1872,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 from .tc_pin_map import verify_slots
                 verify_slots(blob, locked_pins, workshop)
             parsed = decode_ram(parse_circuit_bytes(blob, legacy_fallback=False))
-            geometry = validate_layout(g, parsed, ignore_bodies=extreme)
+            geometry = validate_layout(g, parsed, ignore_bodies=pass_through)
             if target == "foundry":
                 check_canvas(parsed["components"], parsed["wires"], shapes=geometry.footprints)
             logical = layout_components(g, parsed["components"])
@@ -1878,8 +1884,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 constraints = chosen.trace["schematic"]
                 validate_schematic(g, recognition, logical, geometry.footprints,
                                    (constraints["input_gap"], constraints["output_gap"]))
-            if layout in {"blackbox", "blackbox-extreme"}:
-                from .tc_blackbox import check_boundary
+            if layout == "pcl-ex":
+                from .tc_pcl_ex import check_boundary
                 check_boundary(logical, geometry.footprints, parsed["wires"])
             if layout == "topology" and chosen.trace.get("topology") is not None:
                 from .tc_layout_invariants import check_port_boundaries
@@ -2002,8 +2008,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         requested["interface_board"] = interface_board
     requested["recognition"] = recognition
     metrics.update(target=target, canvas=workshop, width=w_box, height=h_box, area=w_box*h_box)
-    if extreme:
-        from .tc_blackbox import body_contacts
+    if pass_through:
+        from .tc_pcl_ex import body_contacts
         metrics["body_contacts"] = body_contacts(parsed)
         metrics["ignore_component_bodies"] = True
     if target == "foundry":

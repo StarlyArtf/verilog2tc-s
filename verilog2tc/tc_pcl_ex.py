@@ -1,4 +1,4 @@
-"""Area-first flat packing. Routing gets a fixed board until it fails."""
+"""PCL-guided area-first packing with pass-through component bodies."""
 from collections import defaultdict
 from math import sqrt
 
@@ -19,12 +19,12 @@ def check_boundary(parts, shapes, wires):
     for part, shape in zip(parts, shapes, strict=True):
         if part["kind"] == "cc_input":
             if any(x < shape.output[0] for w in wires for x, _ in w["points"]):
-                raise ValueError("Wire outside blackbox input edge")
+                raise ValueError("Wire outside PCL-ex input edge")
             break
     for part, shape in zip(parts, shapes, strict=True):
         if part["kind"] == "cc_output":
             if any(x > shape.inputs[0][0] for w in wires for x, _ in w["points"]):
-                raise ValueError("Wire outside blackbox output edge")
+                raise ValueError("Wire outside PCL-ex output edge")
             break
 
 
@@ -92,7 +92,7 @@ def _columns(blocks, height, gap):
 
 
 @timed("placement")
-def _pack(graph, recognition, config, gap, consumer_order=False):
+def _pack(graph, recognition, config, gap, consumer_order=False, height_limit=None):
     blocks = list(_blocks(graph, recognition, config, gap, consumer_order))
     inputs, outputs = (port_order(graph.nodes, kind) for kind in ("cc_input", "cc_output"))
     port_height = 8*(max(len(inputs), len(outputs))-1)+5
@@ -102,10 +102,12 @@ def _pack(graph, recognition, config, gap, consumer_order=False):
     minimum = max(port_height, max((h for _, h, _ in blocks), default=1))
     side = CANVASES[config.canvas_target][1]
     ideal = sqrt(sum((w+gap[0])*(h+gap[1]) for w, h, _ in blocks))
-    heights = {minimum, side}
+    heights = ({max(minimum, height_limit)} if height_limit is not None
+               else {minimum, side})
     steps = {"fast": 4, "normal": 10, "thorough": 20}[config.effort]
-    for step in range(steps+1):
-        heights.add(max(minimum, min(side, round(ideal*(0.5+2*step/steps)))))
+    if height_limit is None:
+        for step in range(steps+1):
+            heights.add(max(minimum, min(side, round(ideal*(0.5+2*step/steps)))))
     best = None
     for limit in sorted(heights):
         checkpoint()
@@ -199,7 +201,7 @@ def _pack_pins(graph, recognition, config, pitch, consumer_order):
     return pos, width, height
 
 
-def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extreme=False):
+def pack_and_route(graph, recognition, config, nets, attempts, verbose):
     from .tc_route import MazeRouter, RoutingFailure
     from .tc_diagonal import finish_failed
 
@@ -213,40 +215,125 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
     if config.effort != "fast":
         schedule.extend([((3, 2), True), ((4, 3), True)])
     schedule.extend([((5, 5), False), ((7, 4), False)])
-    if extreme:
-        pitches = [(1, 1), (2, 2), (3, 2), (4, 3)]
-        if config.effort == "fast":
-            pitches = pitches[::2]
-        elif config.effort == "thorough":
-            pitches.insert(1, (2, 1))
-        # A dense pin array can saturate routing cuts. Try consumer-ordered
-        # columns before the widest pitches, still routing through bodies.
-        retries = [(2, 1), (3, 2), (4, 3)]
-        if config.effort == "thorough":
-            retries.insert(0, (1, 1))
-        # Keep consumer clustering for one more widening step. Switching
-        # to source order can congest the same cut even at larger gaps.
-        retries.append((5, 4))
-        # Try the widest horizontal pitch with both orderings. A balanced
-        # reduction tree can need more space between successive columns.
-        widest = schedule[-1][0]
-        schedule = [(gap, True) for gap in retries] + schedule[-2:] + [(widest, True)]
-    else:
-        pitches = []
-    trials = [(p, True, True) for p in pitches]
-    trials.extend((gap, order, False) for gap, order in schedule)
+    pitches = [(1, 1), (2, 2), (3, 2), (4, 3)]
+    if config.effort == "fast":
+        pitches = pitches[::2]
+    elif config.effort == "thorough":
+        pitches.insert(1, (2, 1))
+    # A dense pin array can saturate routing cuts. Try consumer-ordered
+    # columns before the widest pitches, still routing through bodies.
+    retries = [(2, 1), (3, 2), (4, 3)]
+    if config.effort == "thorough":
+        retries.insert(0, (1, 1))
+    # Keep consumer clustering for one more widening step. Switching
+    # to source order can congest the same cut even at larger gaps.
+    retries.append((5, 4))
+    # Try the widest horizontal pitch with both orderings. A balanced
+    # reduction tree can need more space between successive columns.
+    widest = schedule[-1][0]
+    schedule = [(gap, True) for gap in retries] + schedule[-2:] + [(widest, True)]
+    trials = [(p, True, True, None) for p in pitches]
+    trials.extend((gap, order, False, None) for gap, order in schedule)
+    if len(graph.nodes) >= 128:
+        # Very wide PCL-ex trials can be area-efficient yet impossible to
+        # route. Add controlled heights so the router can use the second
+        # dimension instead of forcing every long connection down one strip.
+        base_height = max(48, round(sqrt(len(graph.nodes) * 32)))
+        for factor in (0.5, 0.75, 1.0, 1.4, 1.9):
+            trials.append(((3, 2), True, False,
+                           max(24, round(base_height * factor))))
     from .tc_pin_map import pin_plan
     interface = pin_plan(graph)
     if interface and len(graph.nodes) > 128:
         # Sparse external rows and large cut demand need wider internal lanes.
         spread = min(22, max(6, int(sqrt(len(graph.nodes))*0.9)))
-        trials.insert(0, ((spread, spread), True, False))
-    for gap, consumer_order, pins_only in trials:
-        pack = _pack_pins if pins_only else _pack
-        pos, width, height = pack(graph, recognition, config, gap, consumer_order)
+        trials.insert(0, ((spread, spread), True, False, None))
+
+    def pcl_fallback():
+        from .tc_geometry import footprint, auxiliary_pins
+        from .tc_layout_invariants import port_order
+        from .tc_route import MazeRouter
+        try:
+            from .tc_pcl import plan_products, route_products
+            plan = plan_products(graph, nets, recognition)
+            positions, wires, rotations, pcl_trace = route_products(
+                graph, nets, config, plan, 0, transport_policy="cost",
+                ignore_bodies=True,
+            )
+            if any(rotations.values()):
+                raise ValueError("PCL-ex fallback cannot carry rotated PCL geometry")
+            core = set()
+            for node in graph.nodes:
+                if node["kind"] in PORT_KINDS:
+                    continue
+                shape = footprint(node["kind"], positions[node["id"]], 0)
+                core.update(shape.body)
+                core.update(shape.inputs)
+                core.update(shape.outputs)
+                core.update(auxiliary_pins(node["kind"], positions[node["id"]], 0))
+            core_x0, core_x1 = min(x for x, _ in core), max(x for x, _ in core)
+            core_y0, core_y1 = min(y for _, y in core), max(y for _, y in core)
+            inputs = port_order(graph.nodes, "cc_input")
+            outputs = port_order(graph.nodes, "cc_output")
+            left = core_x0 - 8
+            right = core_x1 + 8
+            if interface:
+                # A custom pin map already defines rows, directions and fixed
+                # slots. Preserve that interface while reusing PCL's internal
+                # component geometry.
+                interface.place(positions, margin=8)
+            else:
+                if inputs:
+                    start = (core_y0 + core_y1 - 8*(len(inputs)-1)) // 2
+                    positions.update({node: (left, start + 8*j)
+                                      for j, node in enumerate(inputs)})
+                if outputs:
+                    start = (core_y0 + core_y1 - 8*(len(outputs)-1)) // 2
+                    positions.update({node: (right, start + 8*j)
+                                      for j, node in enumerate(outputs)})
+            router = MazeRouter(
+                graph, positions, pad=2, config=config, nets=nets,
+                ignore_bodies=True,
+            )
+            for node in graph.nodes:
+                shape = router.footprints[node["id"]]
+                if node["kind"] == "cc_input":
+                    router.xmin = shape.output[0]
+                elif node["kind"] == "cc_output":
+                    router.xmax = shape.inputs[0][0]
+            ok, failed = router.route_all(
+                config.routing.ripup_iterations, fanout_first=True,
+            )
+            if not ok:
+                raise RuntimeError(f"PCL geometry could not reroute {failed} nets")
+            attempts.append({
+                "fallback": "pcl",
+                "routed": True,
+                "ignore_component_bodies": True,
+                "trace": pcl_trace,
+            })
+            return positions, router.export_wires()
+        except (AssertionError, RuntimeError, ValueError) as error:
+            attempts.append({"fallback": "pcl", "routed": False, "error": str(error)})
+            return None
+
+    if len(graph.nodes) >= 256:
+        fallback = pcl_fallback()
+        if fallback is not None:
+            return fallback
+    for gap, consumer_order, pins_only, height_limit in trials:
+        if pins_only:
+            pos, width, height = _pack_pins(
+                graph, recognition, config, gap, consumer_order,
+            )
+        else:
+            pos, width, height = _pack(
+                graph, recognition, config, gap, consumer_order,
+                height_limit=height_limit,
+            )
         if interface:
             interface.place(pos, margin=max(6, gap[0]+4))
-        router = MazeRouter(graph, pos, pad=0, config=config, nets=nets, ignore_bodies=extreme)
+        router = MazeRouter(graph, pos, pad=0, config=config, nets=nets, ignore_bodies=True)
         for node in graph.nodes:
             shape = router.footprints[node["id"]]
             if node["kind"] == "cc_input":
@@ -263,6 +350,8 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
                      order="consumer" if consumer_order else "source")
         if pins_only:
             trial["pin_pitch"] = trial.pop("gap")
+        elif height_limit is not None:
+            trial["height_limit"] = height_limit
         attempts.append(trial)
         if not failed or all(len(nets[n].sinks) == 1 for n in failed):
             # Exhaust wire-only recovery before opening any component gaps.
@@ -273,7 +362,7 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
             elif dense:
                 router.expansion_limit = config.routing.search_budget * max(1, len(live)//48)
                 rounds = min(rounds, 2)
-            elif consumer_order and (not extreme or pins_only):
+            elif consumer_order and pins_only:
                 router.expansion_limit = config.routing.search_budget * max(4, len(live)//16)
             else:
                 router.expansion_limit = config.routing.search_budget * max(4, len(live)//6)
@@ -295,13 +384,16 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
                 return pos, rescued
         trial.update(routed=False, failed=len(failed))
         if verbose:
-            print(f"  [{'blackbox-extreme' if extreme else 'blackbox'}] {width}x{height} "
+            print(f"  [pcl-ex] {width}x{height} "
                   f"{'pitch' if pins_only else 'gap'}={gap} failed={len(failed)}")
-    raise RoutingFailure(f"Blackbox routing failed after {attempts}")
+    fallback = pcl_fallback()
+    if fallback is not None:
+        return fallback
+    raise RoutingFailure(f"PCL-ex routing failed after {attempts}")
 
 
 def body_contacts(board):
-    """Report the real physical intersections omitted from extreme DRC."""
+    """Report physical intersections intentionally ignored by PCL-ex DRC."""
     from collections import Counter
     from .tc_layout_quality import _wire_cells
 

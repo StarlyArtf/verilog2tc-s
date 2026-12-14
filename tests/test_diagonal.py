@@ -1,4 +1,4 @@
-"""45-degree v16 routes, independent DRC and Blackbox-only generation."""
+"""45-degree v16 routes, independent DRC and PCL-ex-only generation."""
 import unittest
 
 from tools.benchmark_topology_builtins import chain
@@ -84,14 +84,14 @@ class DiagonalTests(unittest.TestCase):
         self.assertEqual(geo.length, 8)
 
     def test_export_targets_and_orthogonal_baseline(self):
-        for mode, target in (("blackbox", "foundry"), ("blackbox", "architecture"),
+        for mode, target in (("pcl-ex", "foundry"), ("pcl-ex", "architecture"),
                              ("maze", "foundry")):
             g = chain()
             blob, stats = route_and_emit(g, layout=mode, target=target, verbose=False)
             b = parse_circuit_bytes(blob, legacy_fallback=False)
             if target == "architecture":
-                read_architecture(g, b)
+                read_architecture(g, b, ignore_bodies=True)
             else:
-                validate_layout(g, b)
-            self.assertEqual(stats["layout_metrics"]["diagonal_steps"] > 0, mode == "blackbox")
+                validate_layout(g, b, ignore_bodies=mode == "pcl-ex")
+            self.assertEqual(stats["layout_metrics"]["diagonal_steps"] > 0, mode == "pcl-ex")
             self.assertFalse(stats["search"]["whole_circuit_fallback"])

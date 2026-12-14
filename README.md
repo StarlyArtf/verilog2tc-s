@@ -90,7 +90,7 @@ py -m verilog2tc examples/rv32i.v -t rv32i -O0 -l pcl --effort fast --debug -o o
 
 ```powershell
 py -m verilog2tc examples/rv32i.v -t rv32i -O3 -l pcl --effort fast --debug -o out/rv32i-O3
-py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder -Os -l blackbox-extreme --debug -o out/decoder-Os
+py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder -Os -l pcl-ex --debug -o out/decoder-Os
 ```
 
 每个局部 E-Graph 以共享信号、已识别的结构组、时序元件和特殊开关为边界。搜索最多向上展开 4 层、12 个运算节点，每个局部图最多 96 个表达式节点、3 轮扩展。使用结合律、分配律及其逆变换、德摩根律、共同选择器和复合门等规则产生等价实现。每轮提取后裁剪无用元件，再对整张网表重新计分，共享结果只计一次。每种提取策略最多尝试 3 轮整图改写，未改善时停止。有限搜索不保证全局最优。
@@ -184,8 +184,7 @@ CLI 有两类入口：
 | `topology` | Stage 4.5。基于真实引脚、共享信号骨架和局部亲和性生成候选，再用布线反馈修正，必要时保留合法回退。 |
 | `pcl` | 生产消费布局（Producer-Consumer Layout，PCL）。先规划输入和中间产物的共享主干线，再按上下游引脚顺序放置元件。适合多端口 RAM 和共享信号密集的扁平电路。 |
 | `channels` | 按逻辑层级或平衡列组织元件，再分配通道和接入轨道。适合需要控制搜索量的大电路。 |
-| `blackbox-extreme` | 实验性扁平布局。允许内部元件实体重叠、导线穿过元件，保留引脚和导线电气检查。仅显式启用。[使用限制](docs/workshop-layout.md#blackbox-extreme) |
-| `blackbox` | 面积优先。按真实占地紧排，输入在最左侧，输出在最右侧。固定位置布线失败后才放宽间距。支持 45° 斜线与布线后压缩。[约束与诊断](docs/workshop-layout.md#blackbox) |
+| `pcl-ex` | 实验性面积优先布局。使用 PCL 产物规划和多高度试放，允许内部元件实体重叠、导线穿过元件，保留引脚和电气检查。仅显式启用。[约束与诊断](docs/workshop-layout.md#pcl-ex) |
 | `maze` | 紧凑网格放置，再用直线、L/Z 形和 A* 绕障布线。 |
 | `auto` | 按规模和功能结构调度 channels、topology、maze 和 pcl。快速档跳过额外物理反馈，标准档和精细档按预算启用反馈，精细档还可跨后端比较已回读的合法方案。 |
 

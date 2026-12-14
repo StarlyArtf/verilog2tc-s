@@ -141,8 +141,8 @@ def compile_verilog_to_tc(
             if target == "architecture":
                 from .tc_architecture import read_architecture
                 board = parse_circuit_bytes(temporary.read_bytes(), legacy_fallback=False)
-                routed, _ = read_architecture(tc_ir, board, ignore_bodies=layout == "blackbox-extreme")
-            elif layout == "blackbox-extreme":
+                routed, _ = read_architecture(tc_ir, board, ignore_bodies=layout == "pcl-ex")
+            elif layout == "pcl-ex":
                 from .equivalence import reconstruct_netlist_from_circuit_data
                 routed = reconstruct_netlist_from_circuit_data(str(temporary), ignore_bodies=True)
             stats["verification"] = verify_against_iverilog(
@@ -183,7 +183,7 @@ def compile_verilog_to_tc(
             print(f"      Pin columns expanded by {expansion['left']} slots left, "
                   f"{expansion['right']} right. Check parent circuit connections.")
         status = ("experimental: component bodies ignored, pin and wire checks passed"
-                  if layout == "blackbox-extreme" else "0 DRC!")
+                  if layout == "pcl-ex" else "0 DRC!")
         print(
             f"      Wrote {out_file} ({stats['bytes']} bytes, "
             f"{stats['components']} comps, {stats['wires']} wires, "
@@ -222,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-O", "--opt-level", type=parse_level, choices=(0, 1, 2, 3, "s", "fast"), default=2,
                     help="TC optimization: 0 baseline, 1 local simplification, 2 global (default), 3 balanced search, s size, fast estimated simulation work")
     ap.add_argument("-l", "--layout", choices=LAYOUT_MODES, default="auto",
-                    help="Placement and routing strategy (default: auto). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Blackbox packs for area with external I/O rails. Experimental blackbox-extreme ignores component bodies.")
+                    help="Placement and routing strategy (default: auto). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Experimental pcl-ex adds area-first pass-through packing with external I/O rails.")
     ap.add_argument("--fallback", choices=("strict", "local", "adaptive"),
                     help="Flat export recovery: same backend only, local repair, or backend switch")
     ap.add_argument("-s", "--layout-style", choices=("readable", "compact", "hierarchical"),
