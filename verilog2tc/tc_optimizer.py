@@ -140,7 +140,7 @@ class TCOptimizer:
         graph.optimizer_report = dict(level=self.level, rounds=passes, rewrites=dict(self.counts),
                                       depth_before=depth, depth_final=logic_depth(graph), register_files=files,
                                       after_lowering=before, final=len(graph.nodes))
-        graph.optimizer_report["cost"] = measure(graph)
+        graph.optimizer_report["cost"] = measure(graph, player=self.profile == "simulation")
         if self.profile:
             graph = self._search(graph)
         return graph
@@ -151,19 +151,28 @@ class TCOptimizer:
         best = score(original, self.profile)
         stats = Counter()
         trials = []
-        for _ in range(3):
-            # Each speculative rewrite owns its node lists and lowering metadata.
-            candidate, changed = self._round(graph.prune_unused(), search=stats)
-            if not changed:
-                break
-            metrics = measure(candidate)
-            key = score(metrics, self.profile)
-            trials.append(dict(metrics=metrics, score=key, accepted=key < best))
-            if key >= best:
-                break
-            graph, best = candidate, key
+        profiles = [self.profile]
+        if original.get("player", {}).get("backend") == "llvm-o2":
+            # Different local extraction objectives can expose cheaper LLVM folds.
+            profiles.extend(("balanced", "size"))
+        winner = original
+        for strategy in profiles:
+            current = baseline
+            previous = score(original, self.profile)
+            for _ in range(3):
+                candidate, changed = self._round(current.prune_unused(), search=stats, strategy=strategy)
+                if not changed:
+                    break
+                metrics = measure(candidate, player=self.profile == "simulation")
+                key = score(metrics, self.profile)
+                trials.append(dict(strategy=strategy, metrics=metrics, score=key, accepted=key < best))
+                if key < best:
+                    graph, best, winner = candidate, key, metrics
+                if key >= previous:
+                    break
+                current, previous = candidate, key
         info = dict(profile=self.profile, baseline=original, trials=trials,
-                    metrics=measure(graph), **stats)
+                    metrics=winner, **stats)
         if graph is not baseline:
             graph.layout_baseline = baseline
         graph.optimizer_report = dict(baseline.optimizer_report, level=self.requested,
@@ -172,7 +181,7 @@ class TCOptimizer:
                                       selected="O2" if graph is baseline else "search")
         return graph
 
-    def _round(self, g, *, balance=False, boolean=False, search=None):
+    def _round(self, g, *, balance=False, boolean=False, search=None, strategy=None):
         uses = Counter(src for node in g.nodes for src in node["inputs"])
         aliases = {}
         # Only nodes interned by TCNetlist._comb are pure. Registers, RAM,
@@ -189,7 +198,7 @@ class TCOptimizer:
         control = ControlPass(g, topo, pure, grouped, uses, self.counts, facts) if facts else None
         trees = LogicTrees(g, pure, grouped, uses, self.counts) if balance else None
         logic = BooleanPass(g, pure, grouped, uses, self.counts) if boolean else None
-        explorer = SearchPass(g, pure, grouped, uses, self.profile, search) if search is not None else None
+        explorer = SearchPass(g, pure, grouped, uses, strategy, search) if search is not None else None
         for i in topo:
             if i not in pure:
                 if trees:

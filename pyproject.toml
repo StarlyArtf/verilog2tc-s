@@ -9,6 +9,9 @@ description = "Compile Verilog RTL into Turing Complete v16 custom components wi
 readme = "README.md"
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+player = ["llvmlite>=0.46,<0.51"]
+
 [project.scripts]
 verilog2tc = "verilog2tc.cli:main"
 

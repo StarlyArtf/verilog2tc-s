@@ -3,6 +3,7 @@ from collections import Counter
 from functools import lru_cache
 
 from .tc_logic import logic_depth
+from .tc_player_cost import estimate
 from .tc_primitives import BODY_BOX, EXTRA_KEEPOUT, DECODER_PIN, wire_inputs
 
 
@@ -40,14 +41,14 @@ def device(kind):
     return (3 if kind == "sram" else 1, area, work)
 
 
-def measure(graph):
+def measure(graph, *, player=True):
     nodes = graph.nodes
     counts = Counter(n["kind"] for n in nodes)
     parts, area, work = (sum(device(k)[j]*qty for k, qty in counts.items()) for j in range(3))
     loads = Counter(x for n in nodes for x in wire_inputs(n))
     return dict(parts=parts, cells=area, work=work, depth=logic_depth(graph),
                 excess_loads=sum(max(0, n-4) for n in loads.values()),
-                pins=sum(loads.values()))
+                pins=sum(loads.values()), **({"player": estimate(graph)} if player else {}))
 
 
 def local_weight(kind, profile):
@@ -69,7 +70,8 @@ def score(m, profile, layout=None):
     if profile == "size":
         return n, area, cells, depth, pressure, wire
     if profile == "simulation":
-        return work, depth, n, pressure, wire, crossings
+        player = m["player"]
+        return player.get("work", work), -player.get("sinkable", 0), depth, n, pressure, wire, crossings
     value = (100*n + 2*cells + 25*work + 180*depth + 5*pressure
              + area//30 + wire//5 + crossings)
     return value, n, depth, work
@@ -94,7 +96,7 @@ def select_layout(graph, route):
         metrics = stats["layout_metrics"]
         physical = dict(area=stats["area"], wire_length=metrics["wire_length"],
                         wire_crossings=metrics["wire_crossings"])
-        key = score(measure(candidate), profile, physical)
+        key = score(candidate.optimizer_report["cost"], profile, physical)
         attempts.append(dict(candidate=tag, score=key, **physical))
         successes.append((key, tag, candidate, blob, stats, debug))
     _, tag, selected, blob, stats, debug = min(successes, key=lambda row: row[0])

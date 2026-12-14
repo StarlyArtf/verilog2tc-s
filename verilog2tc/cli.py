@@ -107,6 +107,17 @@ def compile_verilog_to_tc(
             return blob, stats, trace
 
         tc_ir, blob, stats, debug = select_layout(tc_ir, route)
+        cost = tc_ir.optimizer_report.get("cost", {})
+        if debug is not None and cost and "player" not in cost:
+            from .tc_player_cost import estimate
+            cost["player"] = estimate(tc_ir)
+        if verbose and "player" in cost:
+            model = cost["player"]
+            if model["backend"] == "llvm-o2":
+                print(f"      Player proxy: LLVM {model['llvm']} O2, "
+                      f"{model['before']} -> {model['after']} IR instructions, work={model['work']}")
+            else:
+                print(f"      Structural cost only ({model['reason']})")
         if verbose and "layouts" in tc_ir.optimizer_report:
             print(f"      Cost selection: {tc_ir.optimizer_report['selected']} "
                   f"({tc_ir.optimizer_report['search']['profile']}, {len(tc_ir.nodes)} nodes)")
