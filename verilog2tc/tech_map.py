@@ -19,6 +19,7 @@ from contextlib import contextmanager
 import math
 from .tc_provenance import ChunkLowering, ChunkStep, MuxLowering, MuxStep, OperationLowering
 from .tc_ir import TCNetlist
+from .field_decode import FieldPlanner, control_enable_lookup
 from .tc_optimizer import TCOptimizer
 from .tc_primitives import TARGET
 from .tc_wide import (
@@ -67,6 +68,7 @@ class YosysToTCMapper:
         self.bit_driver: dict[int, tuple[int, int]] = {}
         # Pre-index cells by output bit ID for peephole pattern matching
         self.cells: dict[str, dict] = mod_def.get("cells", {})
+        self.field_planner = FieldPlanner(self.cells.values()) if field_decode else None
         self.bit_to_cell: dict[int, tuple[str, dict]] = {}
         for cname, cdef in self.cells.items():
             cdirs = cdef.get("port_directions", {})
@@ -83,6 +85,8 @@ class YosysToTCMapper:
                                 )
                             self.bit_to_cell[b] = (cname, cdef)
 
+        self.control_enable = (control_enable_lookup(mod_def["ports"], self.bit_to_cell)
+                               if field_decode else None)
         self.mapped_cells: set[str] = set()
         self.cell_out_node: dict[str, int | WideValue] = {}
         self._wide_materialize_cache: dict[tuple[SignalSegment, ...], int] = {}
@@ -728,7 +732,17 @@ class YosysToTCMapper:
                 node = self.g.cc_input(width, label=label)
                 self._register_output_bits(part, node)
             else:
-                node = self.g.cc_output(self.resolve_bits(part, width), width, label=label)
+                data = self.resolve_bits(part, width)
+                enable = self.control_enable(part) if self.control_enable else None
+                if enable is not None:
+                    # Route the shared validity decision into the first consumer
+                    # of each encoded control, before simulation can branch on it.
+                    flag, invert = enable
+                    select = self.resolve_bits([flag], 1)
+                    zero = self.g.const(0, width)
+                    lo, hi = (data, zero) if invert else (zero, data)
+                    data = self.g.mux(select, lo, hi, bits=width)
+                node = self.g.cc_output(data, width, label=label)
             chunks.append((label, offset, width))
             refs.append(PhysicalChunk(node, offset, width))
         PhysicalBundle(size, tuple(refs)).validate(self.g, port_kind=kind)
@@ -745,8 +759,20 @@ class YosysToTCMapper:
         steps = []
         generated = 0
         depth = len(selector_bits)
+        valid = None
+        if self.control_enable is not None and label == "dynamic_word_select":
+            # Keep the validity dependency ahead of the lookup, including
+            # the first branch that O2 may form from the top selector bit.
+            # Avoid a cycle if a comparison consumes this table's output.
+            enable = self.control_enable(selector_bits, available=self.bit_driver)
+            if enable is not None:
+                flag, invert = enable
+                source = self.resolve_bits([flag], 1)
+                valid = self.g.not1(source) if invert else source
         for bit_index, selector_bit in enumerate(selector_bits):
             select = self.resolve_bits([selector_bit], 1)
+            if valid is not None:
+                select = self.g.and1(select, valid)
             next_level = []
             for index in range(0, len(level), 2):
                 inputs = select, level[index], level[index+1]
@@ -1059,6 +1085,24 @@ class YosysToTCMapper:
                 terms.append((source, size, expected))
                 offset += size
                 remaining -= size
+        if len(terms) > 1 and len(left) == len(right) == width:
+            ranges = self.field_planner.plan_ranges(left, [field[1] for field in terms])
+            packed = []
+            cursor = 0
+            for start, count in ranges:
+                packed.extend(terms[cursor:start])
+                group = terms[start:start + count]
+                size = sum(field[1] for field in group)
+                source = self.g.concat_many([field[0] for field in group])
+                expected = 0
+                offset = 0
+                for _, part_width, part_value in group:
+                    expected |= part_value << offset
+                    offset += part_width
+                packed.append((source, size, expected))
+                cursor = start + count
+            packed.extend(terms[cursor:])
+            terms = packed
         return terms
 
     def _field_match(self, source, size, expected):
@@ -1156,7 +1200,10 @@ class YosysToTCMapper:
                 return None
             # Preserve the low prefix even when its driver is fragmented.
             # Put a wider high qualifier before a narrow inner selector.
-            if len(fields) >= 3 and fields[-1][1] > fields[-2][1]:
+            if fields[0][1] > 8:
+                # Group by the remaining qualifiers before combining hits.
+                fields.append(fields.pop(0))
+            elif len(fields) >= 3 and fields[-1][1] > fields[-2][1]:
                 fields[-1], fields[-2] = fields[-2], fields[-1]
             rows.append(fields)
         return self._field_union(rows)

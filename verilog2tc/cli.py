@@ -242,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--target", choices=("foundry", "architecture"), default="foundry",
                     help="Export a placeable component (default) or standalone architecture board")
     ap.add_argument("--field-decode", action="store_true",
-                    help="Share constant field comparisons and factor OR trees of decoder matches")
+                    help="Share decoder comparisons and apply proven validity flags to controls and table indices")
     ap.add_argument("--hierarchy", choices=("flat", "preserve", "auto"), default="flat",
                     help="Flatten RTL (default), preserve RTL instances, or package automatic partitions")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
