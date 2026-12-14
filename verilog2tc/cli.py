@@ -46,6 +46,7 @@ def compile_verilog_to_tc(
     export_pins: str | None = None,
     reserve_tracks: bool = False,
     opt_level: int | str = 2,
+    field_decode: bool = False,
 ) -> dict:
     if verbose:
         print(f"[1/4] Yosys word-level elaboration: {', '.join(verilog_files)}")
@@ -53,7 +54,9 @@ def compile_verilog_to_tc(
 
     if verbose:
         print(f"[2/4] Tech-mapping module '{top}' -> native TC primitives...")
-    tc_ir, clock_ports = map_yosys_to_tc(yosys_json, top, opt_level=opt_level)
+    tc_ir, clock_ports = map_yosys_to_tc(
+        yosys_json, top, opt_level=opt_level, field_decode=field_decode,
+    )
     kind_counts = Counter(n["kind"] for n in tc_ir.nodes if n["kind"] != DECODER_PIN)
     if verbose:
         summary = ", ".join(f"{k}:{v}" for k, v in sorted(kind_counts.items()))
@@ -238,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="Search effort: fast, normal (default), thorough")
     ap.add_argument("--target", choices=("foundry", "architecture"), default="foundry",
                     help="Export a placeable component (default) or standalone architecture board")
+    ap.add_argument("--field-decode", action="store_true",
+                    help="Share constant field comparisons and factor OR trees of decoder matches")
     ap.add_argument("--hierarchy", choices=("flat", "preserve", "auto"), default="flat",
                     help="Flatten RTL (default), preserve RTL instances, or package automatic partitions")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
@@ -291,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
             layout=args.layout, layout_config=config, layout_debug=args.layout_debug,
             routing_debug=args.routing_debug, export_svg=args.export_svg, debug_dir=args.debug_dir,
             config_metadata=resolved, topology_feedback=topology_feedback, fallback=args.fallback,
-            reserve_tracks=args.reserve_tracks, opt_level=args.opt_level, target=args.target, pins=args.pins, export_pins=args.export_pins,
+            reserve_tracks=args.reserve_tracks, opt_level=args.opt_level, field_decode=args.field_decode,
+            target=args.target, pins=args.pins, export_pins=args.export_pins,
         )
     except (ValueError, TypeError, AssertionError, RuntimeError, OSError) as error:
         print(f"verilog2tc: {error}", file=sys.stderr)
@@ -314,18 +320,19 @@ def _compile_hierarchy(args, config):
         automatic = args.hierarchy == "auto"
         design, top = run_yosys_to_json(args.verilog, args.top, verbose=not args.quiet, flatten=automatic)
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", top)
+        mapping = dict(opt_level=args.opt_level, field_decode=args.field_decode)
         if automatic:
-            reference, clocks = map_yosys_to_tc(design, top, opt_level=args.opt_level)
+            reference, clocks = map_yosys_to_tc(design, top, **mapping)
             export = export_auto_hierarchy(reference, clocks, package, name, config,
                                            top_kind=args.target, layout_mode=args.layout, verbose=not args.quiet)
         else:
             export = export_hierarchy(design, top, package, name, config,
                                       top_kind=args.target, layout_mode=args.layout,
-                                      opt_level=args.opt_level)
+                                      **mapping)
         if args.verify:
             if not automatic:
                 flat, _ = run_yosys_to_json(args.verilog, top, verbose=not args.quiet)
-                reference, _ = map_yosys_to_tc(flat, top, opt_level=args.opt_level)
+                reference, _ = map_yosys_to_tc(flat, top, **mapping)
             verify_against_iverilog(args.verilog, top, reference, str(export.top_path),
                                     export.clocks, cycles=args.cycles, routed_netlist=export.graph)
             if not args.quiet:

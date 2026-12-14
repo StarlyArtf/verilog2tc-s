@@ -23,6 +23,95 @@ def map_hdl(source):
 
 
 class WideLegalizationTests(unittest.TestCase):
+    def test_field_decode_matches_disjoint_fields_and_signed_constants(self):
+        bits = list(range(2, 10))
+        fields = bits[:2] + bits[6:]
+        design = {"modules": {"top": {
+            "ports": {"a": {"direction": "input", "bits": bits},
+                      "hit": {"direction": "output", "bits": [10]},
+                      "miss": {"direction": "output", "bits": [11]}},
+            "cells": {
+                "hit": {"type": "$eq", "connections": {"A": fields, "B": list("1001"), "Y": [10]}},
+                "miss": {"type": "$ne", "parameters": {"A_SIGNED": 1, "B_SIGNED": 1},
+                         "connections": {"A": list("01"), "B": fields, "Y": [11]}},
+            },
+        }}}
+        default, _ = map_yosys_to_tc(design, "top")
+        self.assertTrue(any(n["kind"] == "equal" for n in default.nodes))
+        graph, _ = map_yosys_to_tc(design, "top", field_decode=True)
+        self.assertEqual({n["bits"] for n in graph.nodes if n["kind"] == "equal"}, {2})
+        self.assertEqual({n["settings"][0] for n in graph.nodes if n["kind"] == "static_indexer"},
+                         {0, 6})
+        for a in range(256):
+            field = (a & 3) | ((a >> 6) << 2)
+            self.assertEqual(graph.step_logical({"a": a})[0],
+                             {"hit": int(field == 9), "miss": int(field != 14)})
+
+    def test_field_decode_shares_funct3_across_all_eight_matches(self):
+        inst = list(range(2, 34))
+        outputs = list(range(34, 42))
+        key = inst[:7] + inst[12:15] + inst[25:]
+        cells = {}
+        for index, output in enumerate(outputs):
+            constant = list(reversed(f"{(index << 7) | 0x33:017b}"))
+            cells[str(index)] = {"type": "$eq", "connections": {
+                "A": key, "B": constant, "Y": [output],
+            }}
+        design = {"modules": {"top": {"cells": cells, "ports": {
+            "inst": {"direction": "input", "bits": inst},
+            "hits": {"direction": "output", "bits": outputs},
+        }}}}
+        graph, _ = map_yosys_to_tc(design, "top", field_decode=True)
+        field, = [n for n in graph.nodes if n["kind"] == "static_indexer"
+                  and n["bits"] == 3 and n["settings"] == [12]]
+        self.assertEqual(sum(n["kind"] == "equal" and field["id"] in n["inputs"]
+                             for n in graph.nodes), 8)
+        for index in range(8):
+            inst_word = (index << 12) | 0x33
+            for word, expected in ((inst_word, 1 << index), (inst_word ^ 1, 0),
+                                   (inst_word | (1 << 25), 0)):
+                self.assertEqual(graph.step_logical({"inst": word})[0]["hits"], expected)
+
+    def test_field_decode_factors_complete_and_partial_selector_ranges(self):
+        # A complete selector range collapses to its prefix. A dense partial
+        # range keeps the missing value as an exclusion. Also use a hit alone.
+        word = list(range(2, 10))
+        key = word[:2] + word[3:6]
+        cells = {}
+        hits = []
+        for prefix, count in ((1, 8), (2, 7)):
+            for selector in range(count):
+                result = 20 + len(hits)
+                hits.append(result)
+                constant = list(reversed(f"{selector:03b}{prefix:02b}"))
+                cells[str(result)] = {"type": "$eq", "connections": {
+                    "A": key, "B": constant, "Y": [result]}}
+        acc = hits[0]
+        for index, hit in enumerate(hits[1:]):
+            cells[f"or{index}"] = {"type": "$or", "connections": {
+                "A": [acc], "B": [hit], "Y": [40 + index]}}
+            acc = 40 + index
+        cells["miss"] = {"type": "$not", "connections": {"A": [acc], "Y": [60]}}
+        cells["any"] = {"type": "$reduce_or", "connections": {"A": hits, "Y": [61]}}
+        design = {"modules": {"top": {"cells": cells, "ports": {
+            "word": {"direction": "input", "bits": word},
+            "miss": {"direction": "output", "bits": [60]},
+            "any_hit": {"direction": "output", "bits": [61]},
+            "first": {"direction": "output", "bits": hits[:1]},
+        }}}}
+        default, _ = map_yosys_to_tc(design, "top")
+        graph, _ = map_yosys_to_tc(design, "top", field_decode=True)
+        self.assertLess(len(graph.nodes), len(default.nodes))
+        self.assertEqual(sum(n["kind"] == "equal" and n["bits"] == 3
+                             for n in graph.nodes), 2)
+        for word in range(256):
+            prefix, selector = word & 3, (word >> 3) & 7
+            match = prefix == 1 or (prefix == 2 and selector != 7)
+            expected = {"any_hit": int(match), "miss": int(not match),
+                        "first": int(prefix == 1 and selector == 0)}
+            for netlist in (default, graph):
+                self.assertEqual(netlist.step_logical({"word": word})[0], expected)
+
     def test_carries_and_borrows_cross_every_physical_boundary(self):
         rng = random.Random(17)
         for width in (65, 96, 127, 128, 129, 256, 512):

@@ -10,7 +10,7 @@
 2. **原生元件映射与自动模式融合**
    - **存储与控制**：`register_word` / `register_bit`（寄存器）、`counter`（计数器，自动识别 `q <= q + 1` 与带载入/复位的计数器）、原生 v16 RAM（多端口 SRAM、可配置流水线的 DRAM）、`constant`（常量）、`mux_word`（多位选择器）、`switch_word` / `switch_bit`（开关）。单比特常量使用原生 `on` / `off`。单比特选择器先做常量传播和代数化简，其余情况展开为 NOT、AND 和 OR 门，以兼容游戏加载。
    - **算术与比较**：`add`（加法器）、`mul`（乘法器）、`div`（整除器，支持无符号及有符号）、`mod`（模余器，支持无符号及有符号）、`less_s` / `less_u`（有符号/无符号小于，自动派生 `>`, `<=`, `>=`）、`equal`（判等器）、`inc`（递增器，自动融合 `a + 1`）、`neg`（取反器，自动融合 `-a` 与 `a - b`）
-   - **译码**：成组常量判等保持为离散比较和选择逻辑，不融合成原生译码器，从而避免额外的固定引脚布局约束。
+   - **译码**：默认使用离散比较和选择逻辑。`--field-decode` 将拼接字段与常量的比较拆为各连续字段的独立比较，同一字段共享静态索引器。例如 `io_inst[14:12]` 可以直接驱动 8 个三位比较器。对于至少 8 个常量判等组成的单比特或树，综合器还会按共同字段分组，消去已覆盖全部取值的字段，用排除法表示稠密取值集合。这样可以缩短连续的或归约链，实际 FDP 命中情况以仿真器的 `fdp mode=` 日志为准。该选项作用于整个设计，支持 `flat`、`preserve` 和 `auto`。
    - **位计数与移位**：`clz`（前导零计数器）、`ctz`（尾随零计数器）、`asr`（算术右移器）、`lsr`（逻辑右移器）、`lsl`（逻辑左移器）
    - **按位逻辑**：`and_word` / `or_word` / `not_word` / `nand_word` / `nor_word` / `xnor_word` / `xor_word` 及对应 1-bit 门（自动融合 `~(a & b)` → `nand`、`~(a | b)` → `nor`、`~(a ^ b)` → `xnor`）
 3. **架构感知自动布局布线**。平面导出默认启用 `auto`，按结构、规模和搜索档位选择已有算法。混合电路可以在同一网格上组合多种[区域布局和布线策略](docs/regional-layout.md)。按元件、引脚和布线的整体范围居中，超出目标画布（工坊 128×128 大格，架构板 255×255 大格）时尝试其他合法候选。详见[搜索档位与工坊边界](docs/workshop-layout.md)。
@@ -91,6 +91,7 @@ py -m verilog2tc examples/rv32i.v -t rv32i -O0 -l pcl --effort fast --debug -o o
 ```powershell
 py -m verilog2tc examples/rv32i.v -t rv32i -O3 -l pcl --effort fast --debug -o out/rv32i-O3
 py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder -Os -l pcl-ex --debug -o out/decoder-Os
+py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder --field-decode -l channels --effort fast --verify -o out/decoder-fields
 ```
 
 每个局部 E-Graph 以共享信号、已识别的结构组、时序元件和特殊开关为边界。搜索最多向上展开 4 层、12 个运算节点，每个局部图最多 96 个表达式节点、3 轮扩展。使用结合律、分配律及其逆变换、德摩根律、共同选择器和复合门等规则产生等价实现。每轮提取后裁剪无用元件，再对整张网表重新计分，共享结果只计一次。每种提取策略最多尝试 3 轮整图改写，未改善时停止。有限搜索不保证全局最优。

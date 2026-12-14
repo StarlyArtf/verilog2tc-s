@@ -56,7 +56,8 @@ def _is_const_bits(bits: list) -> tuple[bool, int]:
 
 
 class YosysToTCMapper:
-    def __init__(self, module_name: str, mod_def: dict, *, opt_level=2):
+    def __init__(self, module_name: str, mod_def: dict, *, opt_level=2, field_decode=False):
+        self.field_decode = field_decode
         self.optimizer = TCOptimizer(opt_level)
         self.module_name = module_name
         self.mod = mod_def
@@ -1034,6 +1035,132 @@ class YosysToTCMapper:
             parity = bits[0] if parity is None else self.g.xor1(parity, bits[0])
         return parity
 
+    def _decode_fields(self, left, right, width, signed):
+        """Match a constant directly against the source bits, including split fields."""
+        known, pattern = _is_const_bits(right)
+        if not known:
+            known, pattern = _is_const_bits(left)
+            if not known:
+                return None
+            left, right = right, left
+        if signed and right[-1] == "1":
+            pattern -= 1 << len(right)
+        value = self.resolve_value(left, width, signed=signed)
+        terms = []
+        # Each segment is a contiguous source slice or a repeated sign bit.
+        # Reuse the same physical slice and comparison across instruction hits.
+        offset = 0
+        for segment in value.segments:
+            remaining = segment.width
+            while remaining:
+                size = min(PHYSICAL_WORD_WIDTH, remaining)
+                source = materialize_range(self.g, value, offset, size, cache=self._wide_materialize_cache)
+                expected = (pattern >> offset) & ((1 << size) - 1)
+                terms.append((source, size, expected))
+                offset += size
+                remaining -= size
+        return terms
+
+    def _field_match(self, source, size, expected):
+        if size == 1:
+            return source if expected else self.g.not1(source)
+        return self.g.eq(source, self.g.const(expected, size), size)
+
+    @staticmethod
+    def _gate_tree(terms, binary, ternary):
+        while len(terms) > 1:
+            level = []
+            for start in range(0, len(terms), 3):
+                group = terms[start:start + 3]
+                if len(group) == 3:
+                    level.append(ternary(*group))
+                elif len(group) == 2:
+                    level.append(binary(*group))
+                else:
+                    level.append(group[0])
+            terms = level
+        return terms[0]
+
+    def _decode_constant(self, left, right, width, signed):
+        fields = self._decode_fields(left, right, width, signed)
+        if fields is None:
+            return None
+        return self._gate_tree([self._field_match(*f) for f in fields], self.g.and1, self.g.and3)
+
+    def _field_union(self, rows):
+        """Factor a disjunction of field matches, sharing common prefixes."""
+        branches = defaultdict(list)
+        for row in rows:
+            branches[row[0]].append(row[1:])
+        # Identical suffixes allow multiple field values to share one predicate.
+        groups = defaultdict(set)
+        for (source, size, value), tails in branches.items():
+            # A match with no remaining constraints subsumes longer matches.
+            suffix = self._field_union(tails) if all(tails) else None
+            groups[source, size, suffix].add(value)
+        terms = []
+        for (source, size, suffix), values in groups.items():
+            domain = 1 << size
+            if len(values) == domain:
+                if suffix is None:
+                    return self.g.const(1, 1)
+                terms.append(suffix)
+                continue
+            invert = len(values) > domain // 2
+            if invert:
+                values = set(range(domain)) - values
+            matches = [self._field_match(source, size, v) for v in sorted(values)]
+            test = self._gate_tree(matches, self.g.or1, self.g.or3)
+            if invert:
+                test = self.g.not1(test)
+            terms.append(test if suffix is None else self.g.and1(test, suffix))
+        return self._gate_tree(terms, self.g.or1, self.g.or3)
+
+    def _decode_union(self, bits):
+        """Recognize bounded one-bit OR trees of constant comparisons only."""
+        pending = list(bits)
+        seen = set()
+        comparisons = []
+        while pending:
+            bit = pending.pop()
+            if bit in seen:
+                continue
+            seen.add(bit)
+            # Bound speculative walks on non-decoder logic and shared DAGs.
+            if len(seen) > 512:
+                return None
+            _, cell = self.bit_to_cell.get(bit, (None, None))
+            if cell is None:
+                return None
+            ports = cell["connections"]
+            if ports.get("Y") != [bit]:
+                return None
+            kind = cell["type"]
+            if kind in ("$or", "$logic_or") and len(ports["A"]) == len(ports["B"]) == 1:
+                pending.extend((ports["B"][0], ports["A"][0]))
+            elif kind in ("$reduce_or", "$reduce_bool"):
+                pending.extend(reversed(ports["A"]))
+            elif kind in ("$eq", "$eqx") and len(ports["A"]) == len(ports["B"]):
+                left, right = ports["A"], ports["B"]
+                if not (_is_const_bits(right)[0] or _is_const_bits(left)[0]):
+                    return None
+                comparisons.append((left, right))
+            else:
+                return None
+        if len(comparisons) < 8:
+            return None
+        rows = []
+        for left, right in comparisons:
+            fields = self._decode_fields(left, right, len(left), False)
+            if not fields or len(fields) > 16:
+                return None
+            # Preserve the low prefix even when its driver is fragmented.
+            # Put a wider high qualifier before a narrow inner selector.
+            if len(fields) >= 3 and fields[-1][1] > fields[-2][1]:
+                fields[-1], fields[-2] = fields[-2], fields[-1]
+            rows.append(fields)
+        return self._field_union(rows)
+
     def _wide_equal(self, left: WideValue, right: WideValue) -> int:
         a_chunks = materialize_chunks(
             self.g, left, cache=self._wide_materialize_cache,
@@ -1492,8 +1619,19 @@ class YosysToTCMapper:
         a_signed = bool(_param_int(params, "A_SIGNED", 0))
         b_signed = bool(_param_int(params, "B_SIGNED", 0))
 
+        grouped = None
+        if self.field_decode and y_w == 1:
+            if ctype in ("$or", "$logic_or", "$reduce_or", "$reduce_bool"):
+                grouped = self._decode_union(y_bits)
+            elif ctype == "$not" and len(conns["A"]) == 1:
+                # Match before the NOR peephole splits the root.
+                union = self._decode_union(conns["A"])
+                if union is not None:
+                    grouped = self.g.not1(union)
+        if grouped is not None:
+            out = grouped
         # --- Explicit TC Blackbox Primitives ---
-        if ctype == "tc_clz":
+        elif ctype == "tc_clz":
             a = self.resolve_bits(conns["a"], y_w)
             out = self.g.clz(a, y_w)
         elif ctype == "tc_ctz":
@@ -1768,12 +1906,15 @@ class YosysToTCMapper:
         elif ctype in ("$eq", "$eqx", "$ne", "$nex"):
             op_w = max(len(conns["A"]), len(conns["B"]))
             sgn = a_signed and b_signed
-            if op_w > PHYSICAL_WORD_WIDTH:
+            eq1 = None
+            if self.field_decode:
+                eq1 = self._decode_constant(conns["A"], conns["B"], op_w, sgn)
+            if eq1 is None and op_w > PHYSICAL_WORD_WIDTH:
                 eq1 = self._wide_equal(
                     self.resolve_value(conns["A"], op_w, signed=sgn),
                     self.resolve_value(conns["B"], op_w, signed=sgn),
                 )
-            else:
+            elif eq1 is None:
                 a = self.resolve_bits(conns["A"], op_w, signed=sgn)
                 b = self.resolve_bits(conns["B"], op_w, signed=sgn)
                 eq1 = self.g.eq(a, b, op_w)
@@ -1843,10 +1984,10 @@ class YosysToTCMapper:
 def map_yosys_to_tc(
     yosys_json: dict,
     top_module: str,
-    *, opt_level: int | str = 2,
+    *, opt_level: int | str = 2, field_decode: bool = False,
 ) -> tuple[TCNetlist, set[str]]:
     """Convert Yosys JSON top module into a pruned, loop-free TCNetlist + set of stripped clock ports."""
     mod_def = yosys_json["modules"][top_module]
-    mapper = YosysToTCMapper(top_module, mod_def, opt_level=opt_level)
+    mapper = YosysToTCMapper(top_module, mod_def, opt_level=opt_level, field_decode=field_decode)
     tc_netlist = mapper.map_module()
     return tc_netlist, mapper.clock_port_names

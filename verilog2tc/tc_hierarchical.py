@@ -52,7 +52,7 @@ def _display_name(key, module):
     return f"{base}-{hashlib.sha256(key.encode()).hexdigest()[:10]}"
 
 
-def _module_ir(key, data, children, opt_level=2):
+def _module_ir(key, data, children, opt_level=2, field_decode=False):
     ports = dict(data.get("ports", {}))
     child_names = {name for name, _, _ in children}
     module = {**data, "ports": ports,
@@ -83,7 +83,7 @@ def _module_ir(key, data, children, opt_level=2):
             ports[proxy] = {"direction": "input" if port.direction == "output" else "output", "bits": bits}
             proxies[port.name] = proxy
         instances.append((child, Instance(name, child.chip, proxies, _identity(key, name))))
-    mapper = YosysToTCMapper(key, module, opt_level=opt_level)
+    mapper = YosysToTCMapper(key, module, opt_level=opt_level, field_decode=field_decode)
     mapper.clock_bits.update(inherited_clock)
     graph = mapper.map_module()
     if mapper.clock_bits and not mapper.clock_port_names:
@@ -208,7 +208,8 @@ def _validate_package(name, top_kind, layout_mode):
 
 def export_hierarchy(design: dict, top: str, output: Path, name: str,
                      config: LayoutConfig | None = None, *, top_kind: str = "foundry",
-                     layout_mode: str = "auto", opt_level: int | str = 2) -> Export:
+                     layout_mode: str = "auto", opt_level: int | str = 2,
+                     field_decode: bool = False) -> Export:
     """Export one definition per elaborated variant and a board or placeable root."""
     _validate_package(name, top_kind, layout_mode)
     config = config or LayoutConfig()
@@ -229,7 +230,7 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
             definition = modules.get(kind)
             if definition and not int(str(definition.get("attributes", {}).get("blackbox", "0")), 2):
                 children.append((inst,cell,build(kind)))
-        logical, clocks, instances = _module_ir(key, data, children, opt_level)
+        logical, clocks, instances = _module_ir(key, data, children, opt_level, field_decode)
         architecture = key == top and top_kind == "architecture"
         chip, blob, layout = _render_definition(
             logical, instances, name, config, layout_mode, architecture=architecture,
