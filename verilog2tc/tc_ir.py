@@ -457,12 +457,14 @@ class TCNetlist:
                      for index in range(len(offsets)))
 
     # ---------------- Graph Optimization & Checks ----------------
-    def prune_unused(self, *, placement_order=None) -> "TCNetlist":
+    def prune_unused(self, *, placement_order=None, replacements=None) -> "TCNetlist":
         """Remove all nodes that cannot reach any cc_output (and preserve all cc_input)."""
+        replacements = replacements or {}
         reachable = set()
         stack = [n["id"] for n in self.nodes if n["kind"] in ("cc_output", "cc_input")]
         while stack:
             nid = stack.pop()
+            nid = replacements.get(nid, nid)
             if nid in reachable:
                 continue
             reachable.add(nid)
@@ -495,6 +497,10 @@ class TCNetlist:
                 nn["inputs"] = list(n["inputs"])
                 nn["settings"] = list(n["settings"])
                 new_g.nodes.append(nn)
+        # Redirect references, including lowering metadata, to inferred load ports.
+        for old, new in replacements.items():
+            if new in old_to_new:
+                old_to_new[old] = old_to_new[new]
         for nn in new_g.nodes:
             nn["inputs"] = [old_to_new[s] for s in nn["inputs"]]
         new_g.signal_bits = {old_to_new[n]: bits for n, bits in self.signal_bits.items() if n in old_to_new}
@@ -518,7 +524,7 @@ class TCNetlist:
         }
         new_g._const_cache = {key: old_to_new[n] for key, n in self._const_cache.items() if n in old_to_new}
         for key, node in self._comb_cache.items():
-            if node in old_to_new:
+            if node in old_to_new and node not in replacements:
                 kind, bits, out_bits, inputs, settings, custom_string = key
                 new_key = kind, bits, out_bits, tuple(old_to_new[src] for src in inputs), settings, custom_string
                 new_g._comb_cache[new_key] = old_to_new[node]

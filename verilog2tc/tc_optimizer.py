@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from .tc_control import ControlPass
 from .tc_logic import LogicTrees, known_bits, logic_depth, simplify_known
+from .tc_regfile import infer_register_files
 from .tc_wide import PHYSICAL_WORD_WIDTH as WORD
 
 
@@ -112,6 +113,11 @@ class TCOptimizer:
         graph = graph.prune_unused()
         before = len(graph.nodes)
         depth = logic_depth(graph)
+        files = []
+        if self.level == 2:
+            graph, files = infer_register_files(graph)
+            if files:
+                self.counts["register_file"] += len(files)
         passes = 0
         for _ in range((0, 1, 6)[self.level]):
             passes += 1
@@ -127,7 +133,7 @@ class TCOptimizer:
                 if extra > 0:
                     self.counts[kind] += extra
         graph.optimizer_report = dict(level=self.level, rounds=passes, rewrites=dict(self.counts),
-                                      depth_before=depth, depth_final=logic_depth(graph),
+                                      depth_before=depth, depth_final=logic_depth(graph), register_files=files,
                                       after_lowering=before, final=len(graph.nodes))
         return graph
 

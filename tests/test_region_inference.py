@@ -133,7 +133,8 @@ class RegionInferenceTests(unittest.TestCase):
 
 
     def test_cpu_shared_read_trees_stop_at_storage_boundaries(self):
-        graph, _ = map_yosys_to_tc(*run_yosys_to_json(["examples/rv32i.v"], "rv32i"))
+        # Keep the discrete bank for the region recognizer. O2 infers native SRAM.
+        graph, _ = map_yosys_to_tc(*run_yosys_to_json(["examples/rv32i.v"], "rv32i"), opt_level=1)
         graph.instance_paths.clear()
         graph.provenance.clear()
         result = recognize(graph, use_provenance=False)

@@ -1447,7 +1447,10 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             plan = plan_products(g, nets, recognition)
             legacy_trunks = dict(plan.trunks)
             variants = {"fast": 1, "thorough": 8}.get(config.effort, 6)
-            for variant in range(variants):
+            # Inferred read ports feed multiple stages. Give fast mode the
+            # extra tap-order sweep and route their trunks at the last tap.
+            sweep = variants == 1 and any(f["reads"] > 1 for f in g.optimizer_report.get("register_files", ()))
+            for variant in ([1] if sweep else range(variants)):
                 plan.trunks = dict(legacy_trunks)
                 transport_policy = "legacy" if variant < 4 else "cost"
                 begin = time.perf_counter()
