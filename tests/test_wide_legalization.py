@@ -6,7 +6,8 @@ import unittest
 
 from verilog2tc.cli import compile_verilog_to_tc
 from verilog2tc.tc_binary import parse_circuit_v16
-from verilog2tc.tc_hierarchical import export_hierarchy
+from verilog2tc.tc_hierarchical import export_auto_hierarchy, export_hierarchy
+from verilog2tc.tc_layout_config import LayoutConfig
 from verilog2tc.tc_ir import TCNetlist
 from verilog2tc.tc_wide import SignalSegment, WideValue, materialize_range
 from verilog2tc.tech_map import map_yosys_to_tc
@@ -184,6 +185,34 @@ class WideLegalizationTests(unittest.TestCase):
             })
         self.assertEqual(sum(node["kind"] == "div" for node in graph.nodes), 1)
         self.assertEqual(sum(node["kind"] == "mod" for node in graph.nodes), 1)
+
+    def test_auto_hierarchy_extracts_logic_from_a_single_module(self):
+        graph = map_hdl("""
+            module top(input clk, input [64:0] a, b, output reg [64:0] q);
+                always @(posedge clk) q <= a / b;
+            endmodule
+        """)
+        for layout in ("channels", "pcl", "pcl-ex"):
+            with self.subTest(layout=layout):
+                with tempfile.TemporaryDirectory() as directory:
+                    package = Path(directory)
+                    export = export_auto_hierarchy(
+                        graph, {"clk"}, package, "top", LayoutConfig(effort="fast"),
+                        top_kind="foundry", layout_mode=layout,
+                    )
+                    manifest = json.loads((package / "hierarchy.json").read_text(encoding="utf-8"))
+                    self.assertEqual(manifest["hierarchy"], "auto")
+                    self.assertTrue(export.definitions)
+                    board = parse_circuit_v16(str(export.top_path))
+                    self.assertEqual(sum(c["kind"] == "custom" for c in board["components"]),
+                                     len(manifest["instances"]["top"]))
+                    for path in export.definitions.values():
+                        child = parse_circuit_v16(str(path))
+                        self.assertFalse(any(c["kind"].startswith("register") for c in child["components"]))
+                    inputs = {"a": (1 << 65) - 1, "b": 3}
+                    state = export.graph.step_logical(inputs)[1]
+                    self.assertEqual(export.graph.step_logical(inputs, state)[0],
+                                     {"q": ((1 << 65) - 1) // 3})
 
     def test_register_chunks_share_reset_enable_and_clock(self):
         graph = map_hdl("""

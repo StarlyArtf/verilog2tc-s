@@ -9,7 +9,7 @@ from typing import Any
 
 
 LAYOUT_MODES = ("auto", "channels", "pcl", "topology", "maze", "pcl-ex")
-HIERARCHY_MODES = ("auto", "channels", "topology")
+HIERARCHY_MODES = ("auto", "channels", "topology", "pcl", "pcl-ex")
 
 
 @dataclass(frozen=True)

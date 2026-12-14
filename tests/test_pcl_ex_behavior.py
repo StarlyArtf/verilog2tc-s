@@ -22,6 +22,12 @@ class PclExBehaviorTests(unittest.TestCase):
     def emit(self, g, target="foundry"):
         blob, stats = route_and_emit(g, layout="pcl-ex", target=target, verbose=False)
         board = parse_circuit_bytes(blob, legacy_fallback=False)
+        self.assertEqual(stats["layout_metrics"]["diagonal_steps"], 0)
+        for wire in board["wires"]:
+            self.assertTrue(all(
+                a[0] == b[0] or a[1] == b[1]
+                for a, b in zip(wire["points"], wire["points"][1:])
+            ))
         search = stats["search"]
         self.assertEqual(search["selected_engine"], "pcl-ex")
         self.assertFalse(search["whole_circuit_fallback"])

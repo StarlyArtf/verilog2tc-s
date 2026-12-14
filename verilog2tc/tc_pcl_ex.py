@@ -203,7 +203,6 @@ def _pack_pins(graph, recognition, config, pitch, consumer_order):
 
 def pack_and_route(graph, recognition, config, nets, attempts, verbose):
     from .tc_route import MazeRouter, RoutingFailure
-    from .tc_diagonal import finish_failed
 
     live = {src for node in graph.nodes for src in wire_inputs(node)}
     # Keep small steps near contact, then open wider tracks for dense cuts.
@@ -378,10 +377,6 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
             if ok:
                 trial["routed"] = True
                 return pos, router.export_wires()
-            rescued = finish_failed(router)
-            if rescued is not None:
-                trial.update(routed=True, diagonal_rescue=len(failed))
-                return pos, rescued
         trial.update(routed=False, failed=len(failed))
         if verbose:
             print(f"  [pcl-ex] {width}x{height} "

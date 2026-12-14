@@ -1528,21 +1528,6 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 entry["after"] = trial.metrics["area"]
                 if trial.metrics["area"] < base.metrics["area"]:
                     candidates.append(trial)
-            # Keep the verified orthogonal solution until the shortcut board
-            # also passes validation and v16 readback.
-            from .tc_diagonal import shortcuts
-            chosen = _select_candidates(candidates, layout)[0]
-            begin = time.perf_counter()
-            try:
-                paths = shortcuts(
-                    g, chosen.positions, chosen.circuit["wires"], ignore_bodies=True,
-                )
-                diagonal = evaluate(layout, chosen.positions, paths,
-                                    {**chosen.trace, "shortcuts": True}, time.perf_counter()-begin)
-                if diagonal.metrics["diagonal_steps"]:
-                    candidates.append(diagonal)
-            except (AssertionError, RuntimeError, ValueError) as error:
-                attempts[-1]["shortcut_error"] = str(error)
         if layout == "maze":
             begin = time.perf_counter()
             try:

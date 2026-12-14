@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+from .tc_auto_hierarchy import partition_netlist
 from .tc_binary import parse_circuit_bytes
 from .tc_hierarchical_layout import Chip, Instance, Port, external_offset, render_module
 from .tc_ir import TCNetlist
@@ -181,16 +182,35 @@ def expand_hierarchy(root: Module) -> TCNetlist:
     return graph
 
 
-def export_hierarchy(design: dict, top: str, output: Path, name: str,
-                     config: LayoutConfig | None = None, *, top_kind: str = "foundry",
-                     layout_mode: str = "auto", opt_level: int | str = 2) -> Export:
-    """Export one definition per elaborated variant and a board or placeable root."""
+def _render_definition(logical, children, name, config, layout_mode, *, architecture=False):
+    key = logical.name
+    custom_id = 0 if architecture else _identity(name, key)
+    try:
+        blob, layout = render_module(
+            logical, [instance for _, instance in children], custom_id,
+            f"{name} / {key}", config, architecture=architecture, layout_mode=layout_mode,
+        )
+    except (AssertionError, RuntimeError, ValueError) as error:
+        raise type(error)(f"{key}: {error}") from error
+    ports = () if architecture else _public_ports(blob, logical, children)
+    layout["optimizer"] = logical.optimizer_report
+    return Chip(custom_id, ports), blob, layout
+
+
+def _validate_package(name, top_kind, layout_mode):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         raise ValueError("Hierarchy name must use letters, digits, underscores or hyphens")
     if top_kind not in ("architecture", "foundry"):
         raise ValueError(f"Unknown hierarchy top kind: {top_kind}")
     if layout_mode not in HIERARCHY_MODES:
         raise ValueError(f"Unknown hierarchy layout mode: {layout_mode}")
+
+
+def export_hierarchy(design: dict, top: str, output: Path, name: str,
+                     config: LayoutConfig | None = None, *, top_kind: str = "foundry",
+                     layout_mode: str = "auto", opt_level: int | str = 2) -> Export:
+    """Export one definition per elaborated variant and a board or placeable root."""
+    _validate_package(name, top_kind, layout_mode)
     config = config or LayoutConfig()
     modules = design["modules"]
     built = {}
@@ -211,22 +231,56 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
                 children.append((inst,cell,build(kind)))
         logical, clocks, instances = _module_ir(key, data, children, opt_level)
         architecture = key == top and top_kind == "architecture"
-        custom_id = 0 if architecture else _identity(name,key)
-        try:
-            blob, layout = render_module(
-                logical, [i for _,i in instances], custom_id, f"{name} / {key}",
-                config, architecture=architecture, layout_mode=layout_mode,
-            )
-        except (AssertionError, RuntimeError, ValueError) as error:
-            raise type(error)(f"{key}: {error}") from error
-        layout["optimizer"] = logical.optimizer_report
-        public = () if architecture else _public_ports(blob, logical, instances)
-        built[key] = Module(key, _display_name(key,data), logical, clocks,
-                            Chip(custom_id,public), instances,blob,layout)
+        chip, blob, layout = _render_definition(
+            logical, instances, name, config, layout_mode, architecture=architecture,
+        )
+        built[key] = Module(key, _display_name(key, data), logical, clocks,
+                            chip, instances, blob, layout)
         active.remove(key)
         return built[key]
 
     root = build(top)
+    return _write_package(root, built, output, name, top_kind, "preserve")
+
+
+def export_auto_hierarchy(graph, clocks, output, name, config, *, top_kind, layout_mode, verbose=False):
+    """Package physical combinational partitions of a mapped, flat graph."""
+    _validate_package(name, top_kind, layout_mode)
+    root_graph, partitions = partition_netlist(graph)
+    if verbose:
+        print(f"Automatic hierarchy: {len(partitions)} instances from {len(graph.nodes)} TC nodes", flush=True)
+    built = {}
+    instances = []
+    definitions = {}
+
+    for part in partitions:
+        signature = tuple(
+            (n["kind"], n["bits"], n["out_bits"], tuple(n["inputs"]), tuple(n["settings"]),
+             n["custom_string"]) for n in part.graph.nodes
+        )
+        if signature not in definitions:
+            if verbose:
+                print(f"  Routing {part.graph.name} ({len(part.graph.nodes)} nodes including pins)", flush=True)
+            chip, blob, layout = _render_definition(part.graph, [], name, config, layout_mode)
+            key = part.graph.name
+            child = Module(key, key, part.graph, set(), chip, [], blob, layout)
+            definitions[signature] = built[key] = child
+        child = definitions[signature]
+        instances.append((child, Instance(part.graph.name, child.chip, part.proxies,
+                                          _identity(graph.name, part.graph.name))))
+
+    if verbose:
+        print(f"  Routing {graph.name} with {len(instances)} custom instances", flush=True)
+    chip, blob, layout = _render_definition(
+        root_graph, instances, name, config, layout_mode, architecture=top_kind == "architecture",
+    )
+    root = Module(graph.name, name, root_graph, clocks, chip, instances, blob, layout)
+    built[graph.name] = root
+    return _write_package(root, built, output, name, top_kind, "auto")
+
+
+def _write_package(root, built, output, name, top_kind, hierarchy):
+    top = root.key
     verified = expand_hierarchy(root)
     scheme = output / "schematics"
     namespace = "verilog2tc"
@@ -243,7 +297,7 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
         top_path = foundry / top_name / "circuit.data"
     artifacts = [(top_path, root.blob), *((path,built[key].blob) for key,path in definitions.items())]
     manifest = {
-        "target": top_kind, "hierarchy": "preserve",
+        "target": top_kind, "hierarchy": hierarchy,
         "top": top, "top_kind": top_kind, "top_file": top_path.relative_to(output).as_posix(),
         "definitions": {
             key: {"file": path.relative_to(output).as_posix(), "custom_id": built[key].chip.id,

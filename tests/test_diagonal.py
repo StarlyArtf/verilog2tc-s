@@ -83,7 +83,7 @@ class DiagonalTests(unittest.TestCase):
         self.assertEqual(geo.nets[0]["endpoints"], {(3, 0), (11, 5)})
         self.assertEqual(geo.length, 8)
 
-    def test_export_targets_and_orthogonal_baseline(self):
+    def test_export_targets_keep_orthogonal_wiring(self):
         for mode, target in (("pcl-ex", "foundry"), ("pcl-ex", "architecture"),
                              ("maze", "foundry")):
             g = chain()
@@ -93,5 +93,5 @@ class DiagonalTests(unittest.TestCase):
                 read_architecture(g, b, ignore_bodies=True)
             else:
                 validate_layout(g, b, ignore_bodies=mode == "pcl-ex")
-            self.assertEqual(stats["layout_metrics"]["diagonal_steps"] > 0, mode == "pcl-ex")
+            self.assertEqual(stats["layout_metrics"]["diagonal_steps"], 0)
             self.assertFalse(stats["search"]["whole_circuit_fallback"])

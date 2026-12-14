@@ -12,7 +12,7 @@ from .tc_binary import (
 )
 from .tc_architecture import test_device
 from .tc_workshop import center, check_canvas
-from .tc_geometry import Footprint, Point, check_geometry, footprint
+from .tc_geometry import Footprint, Point, auxiliary_pins, check_geometry, footprint
 from .tc_layout_config import LayoutConfig
 from .tc_layout_invariants import PORT_KINDS, check_port_boundaries, footprint_bounds, port_order
 from .tc_route import route_and_emit
@@ -65,6 +65,19 @@ def _shape(component: dict, chips: dict[int, Chip]) -> Footprint:
         body = _rectangle(x, y, inner_left, inner_right, min(ys, default=0)-1, max(ys, default=0)+1)
         return Footprint(body, ins, outs[0] if outs else None, outs[1:])
     return footprint(kind, component["pos"], component.get("rot", 0))
+
+
+def _routing_shapes(components, shapes, pass_through):
+    """Retain custom outlines, public ports, and electrical keepouts in PCL-ex."""
+    if not pass_through:
+        return shapes
+    protected = {*PORT_KINDS, "custom", "push_button", "probe_wire_bit", "probe_wire_word"}
+    return [
+        shape if component["kind"] in protected else replace(
+            shape, body=auxiliary_pins(component["kind"], component["pos"], component["rot"]),
+        )
+        for component, shape in zip(components, shapes, strict=True)
+    ]
 
 
 @dataclass(frozen=True)
@@ -414,9 +427,10 @@ def _route_bridge_path(start, target, blocked, wire_cells, wire_axes, wire_degre
                 continue
             axis2 = 0 if dy == 0 else 1
             edge = frozenset(((x, y), point))
-            penalty = 8 if point != target and point in unsafe else 0
+            if point != target and point in unsafe:
+                continue
             if edge in (horizontal_edges if axis2 == 0 else vertical_edges):
-                penalty += 40
+                continue
             if (x, y) in wire_cells and (
                 axis2 in wire_axes[x, y]
                 or (axis >= 0 and axis2 != axis)
@@ -424,7 +438,7 @@ def _route_bridge_path(start, target, blocked, wire_cells, wire_axes, wire_degre
                 continue
             bend = 2 if axis >= 0 and axis2 != axis else 0
             nxt = point[0], point[1], axis2
-            new_cost = cost + 1 + bend + penalty
+            new_cost = cost + 1 + bend
             if new_cost >= best.get(nxt, 1 << 60):
                 continue
             best[nxt] = new_cost
@@ -481,18 +495,60 @@ def _has_combinational_cycle(components, shapes, wires):
     return visited != len(active)
 
 
+def _check_hierarchy_lvs(graph, components, shapes, geometry, physical_nodes, instances, child_index, by_label):
+    point_net = {p: i for i, n in enumerate(geometry.nets) for p in n["endpoints"]}
+    pads = {}
+    for node, physical in physical_nodes.items():
+        shape = shapes[physical]
+        pads[node] = (shape.inputs, None if graph.nodes[node]["kind"] in DECODER_PINS else shape.output)
+    for n in graph.nodes:
+        if n["kind"] == DECODER_PIN:
+            owner = shapes[physical_nodes[n["inputs"][0]]]
+            pads[n["id"]] = ((), owner.outputs[n["settings"][0]])
+    for instance in instances:
+        c = components[child_index[instance.name]]
+        if c["kind"] != "custom" or c["custom_id"] != instance.chip.id:
+            raise AssertionError(f"Hierarchy LVS: wrong custom definition for {instance.name}")
+        x,y = c["pos"]
+        for port in instance.chip.ports:
+            dx,dy = port.offset
+            point = x+dx,y+dy
+            node = by_label[instance.proxies[port.name]]
+            pads[node] = ((), point) if port.direction == "output" else ((point,), None)
+    drivers = {}
+    for node, (_, pin) in pads.items():
+        net = point_net.get(pin)
+        if net is not None:
+            if net in drivers:
+                raise AssertionError(f"Hierarchy LVS: drivers {drivers[net]} and {node} share a net")
+            drivers[net] = node
+    used = set()
+    for n in graph.nodes:
+        for pin, source in zip(pads[n["id"]][0], wire_inputs(n), strict=True):
+            net = point_net.get(pin)
+            if drivers.get(net) != source:
+                raise AssertionError(f"Hierarchy LVS: component {n['id']} pin {pin} expected driver {source}")
+            used.add(net)
+    if used != set(range(len(geometry.nets))):
+        raise AssertionError("Hierarchy LVS: wire without an expected load")
+    return pads
+
+
 def _build_bridge_plan(
-    plan, instances, chips, original, flat_wires, by_label, inputs, outputs,
-    architecture, custom_id, description, canvas_target,
+    plan, graph, instances, chips, original, flat_wires, by_label, inputs, outputs,
+    architecture, custom_id, description, canvas_target, *, pass_through=False,
 ):
     """Materialize and fully route one interface-plan candidate."""
     components = []
     attachments = {}
+    physical_nodes = {}
+    child_index = {}
     custom = dict(plan.custom_positions)
     instance_by_name = {instance.name: instance for instance in instances}
     for instance in instances:
         point = custom[instance.name]
         index = len(components)
+        child_index[instance.name] = index
         components.append(dict(
             kind="custom", pos=point, rot=0, permanent_id=instance.permanent_id,
             user_label=instance.name, custom_string="", settings=[],
@@ -511,6 +567,7 @@ def _build_bridge_plan(
         if architecture:
             component = test_device(component, keep_pin=False)
         component["pos"] = point
+        physical_nodes[node] = len(components)
         components.append(component)
         shape = _shape(component, chips)
         attachments[node] = shape.output if original[node]["kind"] == "cc_input" else shape.inputs[0]
@@ -539,13 +596,13 @@ def _build_bridge_plan(
         return point[0], point[1] + lift
 
     for node, component in enumerate(original):
-        if node not in attachments:
-            components.append({
-                **component.copy(), "pos": lift_point(component["pos"]),
-            })
+        if node not in attachments and component["kind"] != DECODER_PIN:
+            physical_nodes[node] = len(components)
+            components.append({**component, "pos": lift_point(component["pos"])})
     shapes = [_shape(component, chips) for component in components]
     blocked = {
-        point for shape in shapes for point in _component_points(shape)
+        point for shape in _routing_shapes(components, shapes, pass_through)
+        for point in _component_points(shape)
     }
     wires = [
         {**wire,
@@ -569,7 +626,10 @@ def _build_bridge_plan(
     wire_axes = defaultdict(set)
     wire_degree = defaultdict(int)
 
+    wire_ends = set()
+
     def add_route(points):
+        wire_ends.update((points[0], points[-1]))
         for a, b in zip(points, points[1:]):
             dx = (b[0] > a[0]) - (b[0] < a[0])
             dy = (b[1] > a[1]) - (b[1] < a[1])
@@ -579,16 +639,17 @@ def _build_bridge_plan(
                 point = a[0] + step * dx, a[1] + step * dy
                 wire_cells.add(point)
                 wire_axes[point].add(axis)
-                wire_degree[point] += 1
                 if step < abs(b[0] - a[0]) + abs(b[1] - a[1]):
                     nxt = point[0] + dx, point[1] + dy
                     edges.add(frozenset((point, nxt)))
+                    wire_degree[point] += 1
+                    wire_degree[nxt] += 1
 
     for wire in wires:
         add_route(wire["points"])
 
     def unsafe_cells():
-        return {
+        return wire_ends | {
             point for point, axes in wire_axes.items()
             if len(axes) > 1 or wire_degree[point] != 2
         }
@@ -602,8 +663,11 @@ def _build_bridge_plan(
         source = attachments[node]
         target = lift_point(_old_pin(component, _shape(component, {})))
         net_index = point_net.get(target)
-        if net_index is not None:
-            targets_by_net[net_index].add(target)
+        if net_index is None:
+            if component["kind"] == "cc_input":
+                continue
+            return None, {"name": plan.name, "code": "UNWIRED_PROXY", "component": node}
+        targets_by_net[net_index].add(target)
         if source == target:
             continue
         points = _route_bridge_path(
@@ -662,10 +726,12 @@ def _build_bridge_plan(
         return None, {
             "name": plan.name, "code": "INVALID_SERIALIZED_WIRE", **invalid,
         }
-    compacted = True
-    try:
+    def verify_bridge(actual, actual_shapes):
+        if actual["dependencies"] != sorted(chips):
+            raise AssertionError("Hierarchy serialization changed custom dependencies")
         geometry = check_geometry(
-            actual["components"], actual["wires"], shapes=actual_shapes,
+            actual["components"], actual["wires"],
+            shapes=_routing_shapes(actual["components"], actual_shapes, pass_through),
         )
         check_canvas(
             actual["components"], actual["wires"], shapes=actual_shapes,
@@ -678,6 +744,15 @@ def _build_bridge_plan(
             actual["components"], actual_shapes, actual["wires"],
         ):
             raise ValueError("native combinational cycle after hierarchy bridge")
+        _check_hierarchy_lvs(
+            graph, actual["components"], actual_shapes, geometry, physical_nodes,
+            instances, child_index, by_label,
+        )
+        return geometry
+
+    compacted = True
+    try:
+        geometry = verify_bridge(actual, actual_shapes)
     except (AssertionError, ValueError) as error:
         compacted = False
         components, wires = raw_components, raw_wires
@@ -700,20 +775,7 @@ def _build_bridge_plan(
         actual = parse_circuit_bytes(blob, legacy_fallback=False)
         actual_shapes = [_shape(component, chips) for component in actual["components"]]
         try:
-            geometry = check_geometry(
-                actual["components"], actual["wires"], shapes=actual_shapes,
-            )
-            check_canvas(
-                actual["components"], actual["wires"], shapes=actual_shapes,
-                target=canvas_target,
-            )
-            if canvas_target == "foundry":
-                from .tc_pin_map import check_pin_access
-                check_pin_access(actual["components"], actual_shapes)
-            if _has_combinational_cycle(
-                actual["components"], actual_shapes, actual["wires"],
-            ):
-                raise ValueError("native combinational cycle after hierarchy bridge")
+            geometry = verify_bridge(actual, actual_shapes)
         except (AssertionError, ValueError):
             return None, {
                 "name": plan.name, "code": "BRIDGE_GEOMETRY_FAILED",
@@ -766,6 +828,7 @@ def render_module(
     layout_debug = {}
     if any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes):
         layout_mode = "channels"
+    pass_through = layout_mode == "pcl-ex"
     canvas_target = "architecture" if architecture else "foundry"
     blob, layout_stats = route_and_emit(
         graph, custom_id=custom_id, description=description, verbose=False, layout=layout_mode,
@@ -813,12 +876,15 @@ def render_module(
     routed_plans.extend(plan for plan in plans if plan not in routed_plans)
     candidates = []
     rejected = []
-    routed_names = {plan.name for plan in routed_plans[:bridge_limit]}
-    for plan in routed_plans[:bridge_limit]:
+    routed_names = set()
+    for index, plan in enumerate(routed_plans):
+        if index >= bridge_limit and (candidates or not pass_through):
+            break
+        routed_names.add(plan.name)
         checkpoint()
         candidate_blob, candidate = _build_bridge_plan(
-            plan, instances, chips, original, flat_wires, by_label, inputs, outputs,
-            architecture, custom_id, description, canvas_target,
+            plan, graph, instances, chips, original, flat_wires, by_label, inputs, outputs,
+            architecture, custom_id, description, canvas_target, pass_through=pass_through,
         )
         if candidate_blob is None:
             rejected.append(candidate)
@@ -927,20 +993,9 @@ def render_module(
         return dict(start=points[0], end=points[-1], points=points, color=color, comment="")
 
     wires = [record([move(p) for p in w["points"]], w["color"]) for w in flat_wires]
-    def occupied_cells(points):
-        cells = set()
-        for a, b in zip(points, points[1:]):
-            dx = (b[0] > a[0]) - (b[0] < a[0])
-            dy = (b[1] > a[1]) - (b[1] < a[1])
-            cells.update((a[0] + i*dx, a[1] + i*dy)
-                         for i in range(abs(b[0]-a[0]) + abs(b[1]-a[1]) + 1))
-        return cells
-
-    moved_shapes = [
-        _shape({**component, "pos": move(component["pos"])}, {})
-        for component in original
-    ]
-    route_shapes = [*top_shapes, *moved_shapes]
+    moved_parts = [{**component, "pos": move(component["pos"])} for component in original]
+    moved_shapes = [_shape(component, {}) for component in moved_parts]
+    route_shapes = [*top_shapes, *_routing_shapes(moved_parts, moved_shapes, pass_through)]
     blocked = {p for shape in route_shapes for p in shape.body}
     blocked.update(p for shape in route_shapes for p in (*shape.inputs, *shape.outputs))
     wire_cells, horizontal_edges, vertical_edges = set(), set(), set()
@@ -957,13 +1012,13 @@ def render_module(
                 first = a[0] + step*dx, a[1] + step*dy
                 second = first[0] + dx, first[1] + dy
                 edges.add(frozenset((first, second)))
+                wire_cells.update((first, second))
                 wire_axes[first].add(axis)
                 wire_axes[second].add(axis)
                 wire_degree[first] += 1
                 wire_degree[second] += 1
 
     for wire in wires:
-        wire_cells.update(occupied_cells(wire["points"]))
         add_wire_edges(wire["points"])
     unsafe_wire_cells = {
         point for point, axes in wire_axes.items()
@@ -1055,7 +1110,6 @@ def render_module(
         points = route_bridge((x,y), target, blocked)
         if points is None:
             raise ValueError(f"Cannot connect hierarchical pin {c['user_label']} at {(x,y)} to {target}")
-        wire_cells.update(occupied_cells(points))
         add_wire_edges(points)
         unsafe_wire_cells = {
             point for point, axes in wire_axes.items()
@@ -1082,46 +1136,20 @@ def render_module(
         raise AssertionError("Hierarchy serialization changed component records or dependencies")
     decoded_components = actual["components"]
     shapes = [_shape(c, chips) for c in decoded_components]
-    geometry = check_geometry(decoded_components, actual["wires"], shapes=shapes)
+    geometry = check_geometry(
+        decoded_components, actual["wires"],
+        shapes=_routing_shapes(decoded_components, shapes, pass_through),
+    )
     check_canvas(decoded_components, actual["wires"], shapes=shapes, target=canvas_target)
     if not architecture:
         from .tc_pin_map import check_pin_access
         check_pin_access(decoded_components, shapes)
     if not architecture:
         check_port_boundaries(decoded_components, shapes)
-    point_net = {p: i for i, n in enumerate(geometry.nets) for p in n["endpoints"]}
-    pads = {}
-    for node, physical in (native_nodes | external_index).items():
-        shape = shapes[physical]
-        pads[node] = (shape.inputs, None if graph.nodes[node]["kind"] in DECODER_PINS else shape.output)
-    for n in graph.nodes:
-        if n["kind"] == DECODER_PIN:
-            owner = shapes[native_nodes[n["inputs"][0]]]
-            pads[n["id"]] = ((), owner.outputs[n["settings"][0]])
-    for instance in instances:
-        c = decoded_components[child_index[instance.name]]
-        x,y = c["pos"]
-        for port in chips[c["custom_id"]].ports:
-            dx,dy = port.offset
-            point = x+dx,y+dy
-            node = by_label[instance.proxies[port.name]]
-            pads[node] = ((), point) if port.direction == "output" else ((point,), None)
-    drivers = {}
-    for node, (_, pin) in pads.items():
-        net = point_net.get(pin)
-        if net is not None:
-            if net in drivers:
-                raise AssertionError(f"Hierarchy LVS: drivers {drivers[net]} and {node} share a net")
-            drivers[net] = node
-    used = set()
-    for n in graph.nodes:
-        for pin, source in zip(pads[n["id"]][0], wire_inputs(n), strict=True):
-            net = point_net.get(pin)
-            if drivers.get(net) != source:
-                raise AssertionError(f"Hierarchy LVS: component {n['id']} pin {pin} expected driver {source}")
-            used.add(net)
-    if used != set(range(len(geometry.nets))):
-        raise AssertionError("Hierarchy LVS: wire without an expected load")
+    pads = _check_hierarchy_lvs(
+        graph, decoded_components, shapes, geometry, native_nodes | external_index,
+        instances, child_index, by_label,
+    )
     # Project the physical child pads back to their proxy node IDs. Bodies
     # count once per child, even when it has multiple boundary pins.
     logical = []

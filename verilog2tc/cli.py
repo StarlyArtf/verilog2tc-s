@@ -16,7 +16,7 @@ from .tc_cost import parse_level, select_layout
 from .tc_config_resolver import ConfigResolver, ResolvedConfig
 from .tc_layout_config import HIERARCHY_MODES, LAYOUT_MODES, LayoutConfig
 from .tc_layout_debug import write_debug
-from .tc_hierarchical import export_hierarchy
+from .tc_hierarchical import export_auto_hierarchy, export_hierarchy
 from .tc_route import route_and_emit
 from .tc_primitives import DECODER_PIN
 from .tech_map import map_yosys_to_tc
@@ -238,8 +238,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="Search effort: fast, normal (default), thorough")
     ap.add_argument("--target", choices=("foundry", "architecture"), default="foundry",
                     help="Export a placeable component (default) or standalone architecture board")
-    ap.add_argument("--hierarchy", choices=("flat", "preserve"), default="flat",
-                    help="Flatten RTL (default) or preserve instances in a package named after the top module")
+    ap.add_argument("--hierarchy", choices=("flat", "preserve", "auto"), default="flat",
+                    help="Flatten RTL (default), preserve RTL instances, or package automatic partitions")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
     ap.add_argument("--reserve-tracks", action="store_true",
                     help="Reserve channel tracks for reroute and compact (-l channels --debug)")
@@ -254,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--debug-dir", help="Directory for requested debug outputs")
     ap.add_argument("-q", "--quiet", action="store_true", help="Reduce log output")
     args = ap.parse_args(argv)
-    preserve = args.hierarchy == "preserve"
+    package_hierarchy = args.hierarchy != "flat"
     if args.debug:
         args.layout_debug = args.routing_debug = args.export_svg = True
 
@@ -275,10 +275,10 @@ def main(argv: list[str] | None = None) -> int:
         config = resolved.config
         if args.cycles < 1:
             raise ValueError("--cycles must be positive")
-        topology_feedback = args.layout in {"auto", "topology"} and not preserve
-        if args.reserve_tracks and (preserve or args.layout != "channels"):
+        topology_feedback = args.layout in {"auto", "topology"} and not package_hierarchy
+        if args.reserve_tracks and (package_hierarchy or args.layout != "channels"):
             raise ValueError("--reserve-tracks requires -l channels --hierarchy flat")
-        if preserve:
+        if package_hierarchy:
             if args.pins or args.export_pins:
                 raise ValueError("Pin maps require --hierarchy flat")
             if args.fallback:
@@ -302,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _compile_hierarchy(args, config):
     if args.layout not in HIERARCHY_MODES:
-        raise ValueError("--hierarchy preserve supports auto, channels and topology")
+        raise ValueError(f"Packaged hierarchy supports {', '.join(HIERARCHY_MODES)}")
     if args.layout_debug or args.routing_debug or args.export_svg:
         raise ValueError("Hierarchical packages include hierarchy.json; flat-layout debug flags require a flat export")
     output = Path(args.output).resolve()
@@ -311,14 +311,21 @@ def _compile_hierarchy(args, config):
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".verilog2tc-hierarchy-") as scratch:
         package = Path(scratch) / "package"
-        design, top = run_yosys_to_json(args.verilog, args.top, verbose=not args.quiet, flatten=False)
+        automatic = args.hierarchy == "auto"
+        design, top = run_yosys_to_json(args.verilog, args.top, verbose=not args.quiet, flatten=automatic)
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", top)
-        export = export_hierarchy(design, top, package, name, config,
-                                  top_kind=args.target,
-                                  layout_mode=args.layout, opt_level=args.opt_level)
+        if automatic:
+            reference, clocks = map_yosys_to_tc(design, top, opt_level=args.opt_level)
+            export = export_auto_hierarchy(reference, clocks, package, name, config,
+                                           top_kind=args.target, layout_mode=args.layout, verbose=not args.quiet)
+        else:
+            export = export_hierarchy(design, top, package, name, config,
+                                      top_kind=args.target, layout_mode=args.layout,
+                                      opt_level=args.opt_level)
         if args.verify:
-            flat, _ = run_yosys_to_json(args.verilog, top, verbose=not args.quiet)
-            reference, _ = map_yosys_to_tc(flat, top, opt_level=args.opt_level)
+            if not automatic:
+                flat, _ = run_yosys_to_json(args.verilog, top, verbose=not args.quiet)
+                reference, _ = map_yosys_to_tc(flat, top, opt_level=args.opt_level)
             verify_against_iverilog(args.verilog, top, reference, str(export.top_path),
                                     export.clocks, cycles=args.cycles, routed_netlist=export.graph)
             if not args.quiet:

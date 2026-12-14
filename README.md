@@ -468,7 +468,7 @@ py -3.14 tools/layout_quality_observatory.py --case alu --case counter --verify
 
 ## 选择导出目标与模块层次
 
-`--target` 决定游戏中的顶层类型，`--hierarchy` 决定是否保留 RTL 子模块。省略两者时继续生成单个平面工坊元件。
+`--target` 决定游戏中的顶层类型，`--hierarchy` 决定如何分组电路。省略两者时继续生成单个平面工坊元件。
 
 | 目标 | 层次 | 输出 |
 |---|---|---|
@@ -476,19 +476,24 @@ py -3.14 tools/layout_quality_observatory.py --case alu --case counter --verify
 | `architecture` | `flat` | 一张独立架构板，直接摆放全部原生元件，不依赖子元件 |
 | `foundry` | `preserve` | 一个顶层工坊元件和所需的子元件定义 |
 | `architecture` | `preserve` | 一张独立架构板和它引用的工坊子元件定义 |
+| `foundry` | `auto` | 一个顶层工坊元件和从综合网表自动折叠出的子元件 |
+| `architecture` | `auto` | 一张独立架构板和从综合网表自动折叠出的子元件 |
 
 ```powershell
 py -3.14 -m verilog2tc examples/rv32i.v -t rv32i --target architecture --hierarchy flat -o out/cpu-board --debug
 py -3.14 -m verilog2tc examples/rv32i_hierarchical.v -t rv32i_alu --target foundry --hierarchy flat -o out/alu-component --verify
 py -3.14 -m verilog2tc design.v -t top --target architecture --hierarchy preserve -o out/board-package
 py -3.14 -m verilog2tc design.v -t top --target foundry --hierarchy preserve -o out/component-package
+py -3.14 -m verilog2tc design.v -t top --target architecture --hierarchy auto -l channels --verify -o out/auto-package
 ```
 
 层次包名由顶层模块名自动生成，字母、数字、下划线和连字符以外的连续字符会替换为下划线。`--organization` 只影响布局空间组织。
 
 Architecture 使用单比特按钮、多比特常量和输出探针。平面导出按真实器件引脚位置对齐已有接线。多比特输入常量初始为 0，测试时需要手动设置。隐式全局时钟仍由游戏驱动。`--verify` 从 v16 回读接线，将输入测试器件作为可施加激励的逻辑端口，与 RTL 比较。该检查不模拟手动操作。
 
-平面导出接受文件名或目录，默认使用 auto。保留层次时请指定新目录，支持 auto（默认）、channels 和 topology。子模块以工坊元件符号布局，相同定义复用元件 ID。包内的 `hierarchy.json` 记录顶层和各子元件文件路径、实例、引脚、布局与实际画布。
+平面导出接受文件名或目录，默认使用 auto。两种层次包都要求指定新目录，支持 `auto`（默认）、`channels`、`topology`、`pcl` 和 `pcl-ex`。`pcl-ex` 的穿体规则适用于模块内的原生器件，并保留子元件外形、工坊外部端口和引脚的接线间距。子模块以工坊元件符号布局，相同定义复用元件 ID。包内的 `hierarchy.json` 记录顶层和各子元件文件路径、实例、引脚、布局与实际画布。
+
+`--hierarchy auto` 先展平 RTL，再按数据依赖和跨区引脚数，从已技术映射的 TC 网表选取组合逻辑块。单个 Verilog 模块中的逻辑也可以折叠。寄存器、时钟和原生 RAM 保留在顶层，具有相同器件和接线的区块可以复用同一个子元件定义。没有合适区块时，包内只有顶层。折叠减少的是顶层的原生器件数量，各子元件和顶层仍各自接受画布和布线检查。
 
 产品阶段 5 进一步把综合后保留的 `instance_paths` 转为递归模块作用域。normal/thorough
 的 `auto/channels` 会加入 `hierarchical-regions` 候选，并把模块作为整体参与
@@ -511,7 +516,7 @@ Macro 反馈；fast 档跳过。`--debug` 写出 `hierarchy_scopes.json`。该�
 | 工坊元件 | `%APPDATA%/Turing Complete/schematics/foundry/verilog2tc/<元件名>/circuit.data` |
 | 独立架构板 | `%APPDATA%/Turing Complete/schematics/architecture/verilog2tc/<板名>/circuit.data` |
 
-保留层次的包需要将整个 `schematics/` 合并到存档的同名目录，保留所有引用的工坊定义。安装同名顶层的多个版本时，请使用不同的顶层模块名以区分包名和元件 ID。
+两种层次包都需要将整个 `schematics/` 合并到存档的同名目录，保留所有引用的工坊定义。安装同名顶层的多个版本时，请使用不同的顶层模块名以区分包名和元件 ID。
 
 转换器输出游戏原生 v16 格式，包括 64 位元件成本字段和 16 位导线段编码。仅工坊自定义元件带外观区块。如果手上的文件由旧版转换器生成，请重新编译后再导入。
 

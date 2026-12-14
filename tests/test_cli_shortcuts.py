@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from verilog2tc.cli import main
+from verilog2tc.tc_binary import parse_circuit_v16
 
 
 class CommandShortcutsTests(unittest.TestCase):
@@ -74,6 +75,45 @@ class CommandShortcutsTests(unittest.TestCase):
             manifest = json.loads((output / "hierarchy.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["top_kind"], "architecture")
             self.assertEqual(manifest["architecture"], manifest["top_file"])
+
+    def test_preserved_hierarchy_uses_requested_pcl_backend(self):
+        design = {"modules": {
+            "top": {
+                "ports": {"a": {"direction": "input", "bits": [2]},
+                          "b": {"direction": "input", "bits": [3]},
+                          "y": {"direction": "output", "bits": [5]}},
+                "cells": {
+                    "child": {"type": "child", "connections": {"a": [2], "y": [4]}},
+                    "xor": {"type": "$xor", "connections": {"A": [4], "B": [3], "Y": [5]}},
+                },
+            },
+            "child": {
+                "ports": {"a": {"direction": "input", "bits": [2]},
+                          "y": {"direction": "output", "bits": [3]}},
+                "cells": {"inv": {"type": "$not", "connections": {"A": [2], "Y": [3]}}},
+            },
+        }}
+        with TemporaryDirectory() as scratch, \
+                patch("verilog2tc.cli.run_yosys_to_json", return_value=(design, "top")):
+            for layout in ("pcl", "pcl-ex"):
+                with self.subTest(layout=layout):
+                    output = Path(scratch) / layout
+                    self.assertEqual(main([
+                        "test.v", "-o", str(output), "--hierarchy", "preserve",
+                        "--target", "architecture", "-l", layout, "--effort", "fast", "-q",
+                    ]), 0)
+                    manifest = json.loads((output / "hierarchy.json").read_text(encoding="utf-8"))
+                    prefix = "pcl-0" if layout == "pcl" else "pcl-ex"
+                    self.assertTrue(manifest["top_layout"]["layout"].startswith(prefix))
+                    child = manifest["definitions"]["child"]
+                    self.assertTrue(child["layout"]["layout"].startswith(prefix))
+                    for filename in (manifest["top_file"], child["file"]):
+                        board = parse_circuit_v16(str(output / filename))
+                        for wire in board["wires"]:
+                            self.assertTrue(all(
+                                a[0] == b[0] or a[1] == b[1]
+                                for a, b in zip(wire["points"], wire["points"][1:])
+                            ))
 
     def test_reroute_subcommand_dispatches_to_existing_entry(self):
         with patch("verilog2tc.structured_routing.run") as reroute:
