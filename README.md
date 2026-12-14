@@ -142,6 +142,17 @@ py -m verilog2tc examples/rv32i.v -t rv32i -Ofast -l pcl --effort fast --debug -
 
 例如 `examples/rv32i.v` 会生成一块 128 字节的 32 位 SRAM，具有两个读取端口和一个写入端口，保留 `x0` 恒零。
 
+### 带主存的 RV32I 独立架构板
+
+```powershell
+py -m verilog2tc examples/rv32i.v examples/rv32i_system.v -t rv32i_system -Ofast -l pcl --target architecture --hierarchy flat --debug -o out/rv32i-system-Ofast
+```
+
+将生成的 `circuit.data` 放入 `schematics/architecture/rv32i-system-Ofast/`。运行时前 8 拍由启动电路写入 [示例程序](examples/rv32i_system.v)，随后 CPU 从地址 0 取指。程序在 `0x100` 累加一个 32 位计数值，并把结果复制到 `0x104`。观察 `count` 探针，每 6 拍增加 1。另有 `pc`、`instruction`、`booting`、`trap`、`trap_cause` 探针。按住 `rst` 至少一拍再松开可重新装载程序。
+
+主存为 64 KiB 小端 SRAM，取指、数据和计数探针共用三个读口，四个字节写口支持 SB、SH 和 SW。地址只使用低 16 位，高地址回绕。重启会覆盖前 32 字节及程序写入的数据，没有全内存清零。修改 `boot_word` 后重新综合可替换八条启动指令。RTL 仿真开始时需给一个复位脉冲，见 [测试](tests/test_rv32i_system.v)。
+
+
 所有等级都禁用游戏原生 ROL/ROR。显式 `tc_rol` 和 `tc_ror` 通过逻辑移位和按位或实现，移位量按数据宽度取模。已有存档仍可回读。
 
 使用 `--debug` 后查看 `layout_debug/optimizer.json`。`rewrites` 按规则统计改写次数，其中 `and_3_bit`、`or_3_bit` 记录净新增的三输入门数。`after_lowering` 是动态选择映射完成后的元件数，`final` 是后续化简后的元件数。同一阶段的 `depth_before` 和 `depth_final` 记录最长组合路径的元件级数，输入、常量和寄存器输出从 0 级起算，不计输出端口。比较总收益需单独运行 `-O0`。元件数和线长不能直接换算成游戏仿真速度。
