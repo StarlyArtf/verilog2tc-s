@@ -404,6 +404,203 @@ class YosysToTCMapper:
         self._record_chunks("carry_chain", left.width, steps)
         return self._wide_result(chunks, left.width)
 
+    def _mul_u32_full(self, left, right):
+        """Return the full 64-bit product of two 32-bit physical signals."""
+        zero16 = self.g.const(0, 16)
+        zero32 = self.g.const(0, 32)
+
+        def half(value):
+            return (
+                self.g.concat2(self.g.slice(value, 0, 16), zero16),
+                self.g.concat2(self.g.slice(value, 16, 16), zero16),
+            )
+
+        a0, a1 = half(left)
+        b0, b1 = half(right)
+        p0 = self.g.mul(a0, b0, 32)
+        p1 = self.g.mul(a0, b1, 32)
+        p2 = self.g.mul(a1, b0, 32)
+        p3 = self.g.mul(a1, b1, 32)
+
+        def shifted_16(product):
+            low = self.g.concat2(
+                zero16, self.g.slice(product, 0, 16),
+            )
+            high = self.g.concat2(
+                self.g.slice(product, 16, 16), zero16,
+            )
+            return self.g.concat2(low, high)
+
+        p0_wide = self.g.concat2(p0, zero32)
+        p3_wide = self.g.concat2(zero32, p3)
+        middle = self.g.add(shifted_16(p1), shifted_16(p2), 64)
+        return self.g.add(self.g.add(p0_wide, middle, 64), p3_wide, 64)
+
+    def _mul_u64_full(self, left, right):
+        """Return a 128-bit WideValue for the full unsigned 64×64 product."""
+        zero64 = self.g.const(0, 64)
+        zero32 = self.g.const(0, 32)
+        products = (
+            self._mul_u32_full(self.g.slice(left, 0, 32),
+                               self.g.slice(right, 0, 32)),
+            self._mul_u32_full(self.g.slice(left, 0, 32),
+                               self.g.slice(right, 32, 32)),
+            self._mul_u32_full(self.g.slice(left, 32, 32),
+                               self.g.slice(right, 0, 32)),
+            self._mul_u32_full(self.g.slice(left, 32, 32),
+                               self.g.slice(right, 32, 32)),
+        )
+        p0, p1, p2, p3 = products
+
+        def shifted_32(product):
+            low = self.g.concat2(
+                zero32, self.g.slice(product, 0, 32),
+            )
+            high = self.g.concat2(
+                self.g.slice(product, 32, 32), zero32,
+            )
+            return WideValue.from_signals(((low, 64), (high, 64)))
+
+        terms = (
+            WideValue.from_signals(((p0, 64), (zero64, 64))),
+            shifted_32(p1),
+            shifted_32(p2),
+            WideValue.from_signals(((zero64, 64), (p3, 64))),
+        )
+        result = self._constant_value(0, 128)
+        for term in terms:
+            result = self._wide_arithmetic("$add", result, term)
+        return result
+
+    def _wide_limb(self, value, index):
+        offset = index * PHYSICAL_WORD_WIDTH
+        remaining = value.width - offset
+        if remaining <= 0:
+            return self.g.const(0, PHYSICAL_WORD_WIDTH)
+        part = value.slice(offset, min(PHYSICAL_WORD_WIDTH, remaining))
+        part = self._resize_value(part, PHYSICAL_WORD_WIDTH, signed=False)
+        return materialize_range(
+            self.g, part, 0, PHYSICAL_WORD_WIDTH,
+            cache=self._wide_materialize_cache,
+        )
+
+    def _wide_multiply(self, left, right, width, left_signed, right_signed):
+        left = self._resize_value(left, width, signed=left_signed)
+        right = self._resize_value(right, width, signed=right_signed)
+        limbs = (width + PHYSICAL_WORD_WIDTH - 1) // PHYSICAL_WORD_WIDTH
+        zero64 = self.g.const(0, PHYSICAL_WORD_WIDTH)
+        result = self._constant_value(0, width)
+        for i in range(limbs):
+            a = self._wide_limb(left, i)
+            for j in range(limbs):
+                if i+j >= limbs:
+                    continue
+                product = self._mul_u64_full(a, self._wide_limb(right, j))
+                parts = materialize_chunks(
+                    self.g, product, cache=self._wide_materialize_cache,
+                )
+                chunks = [zero64] * limbs
+                chunks[i+j] = parts[0][0]
+                if i+j+1 < limbs:
+                    chunks[i+j+1] = parts[1][0]
+                term = WideValue.from_signals(
+                    [(chunk, PHYSICAL_WORD_WIDTH) for chunk in chunks],
+                )
+                result = self._wide_arithmetic("$add", result, term)
+        return result.slice(0, width)
+
+    def _wide_negate(self, value):
+        return self._wide_arithmetic(
+            "$sub", self._constant_value(0, value.width), value,
+        )
+
+    def _wide_unsigned_divmod(self, dividend, divisor):
+        width = dividend.width
+        work_width = width + 1
+        dividend = self._resize_value(dividend, work_width, signed=False)
+        divisor = self._resize_value(divisor, work_width, signed=False)
+        remainder = self._constant_value(0, work_width)
+        quotient_bits = [None] * width
+        for bit_index in reversed(range(width)):
+            remainder = self._static_shift(remainder, -1, None)
+            bit_value = WideValue.from_signals((
+                (materialize_range(
+                    self.g, dividend, bit_index, 1,
+                    cache=self._wide_materialize_cache,
+                ), 1),
+            ))
+            bit_value = self._resize_value(bit_value, work_width, signed=False)
+            remainder = self._wide_arithmetic("$add", remainder, bit_value)
+            less = self._wide_less(remainder, divisor, False)
+            quotient_bit = self.g.not1(less)
+            difference = self._wide_arithmetic("$sub", remainder, divisor)
+            merged = self._wide_mux_value(
+                quotient_bit, remainder, difference, work_width,
+            )
+            remainder = (merged if isinstance(merged, WideValue)
+                         else WideValue.from_signals(((merged, work_width),)))
+            quotient_bits[bit_index] = quotient_bit
+
+        chunks = []
+        for offset, chunk_width in TARGET.chunk_plan(width, "port"):
+            chunks.append((
+                self.g.concat_many(
+                    quotient_bits[offset:offset+chunk_width],
+                ),
+                chunk_width,
+            ))
+        quotient = WideValue.from_signals(chunks)
+        nonzero = self._wide_nonzero(divisor)
+        all_ones = self._constant_value((1 << width) - 1, width)
+        quotient = self._wide_mux_value(nonzero, all_ones, quotient, width)
+        if not isinstance(quotient, WideValue):
+            quotient = WideValue.from_signals(((quotient, width),))
+        remainder = remainder.slice(0, width)
+        remainder = self._wide_mux_value(
+            nonzero, dividend.slice(0, width), remainder, width,
+        )
+        if not isinstance(remainder, WideValue):
+            remainder = WideValue.from_signals(((remainder, width),))
+        return quotient, remainder
+
+    def _wide_divmod(self, left, right, width, signed, quotient):
+        left = self._resize_value(left, width, signed=signed)
+        right = self._resize_value(right, width, signed=signed)
+        if signed:
+            left_sign = materialize_range(
+                self.g, left, width-1, 1, cache=self._wide_materialize_cache,
+            )
+            right_sign = materialize_range(
+                self.g, right, width-1, 1, cache=self._wide_materialize_cache,
+            )
+            abs_left = self._wide_mux_value(
+                left_sign, left, self._wide_negate(left), width,
+            )
+            abs_right = self._wide_mux_value(
+                right_sign, right, self._wide_negate(right), width,
+            )
+            abs_left = (abs_left if isinstance(abs_left, WideValue)
+                        else WideValue.from_signals(((abs_left, width),)))
+            abs_right = (abs_right if isinstance(abs_right, WideValue)
+                         else WideValue.from_signals(((abs_right, width),)))
+            unsigned_quotient, unsigned_remainder = self._wide_unsigned_divmod(
+                abs_left, abs_right,
+            )
+            quotient_sign = self.g.xor1(left_sign, right_sign)
+            result_quotient = self._wide_mux_value(
+                quotient_sign, unsigned_quotient,
+                self._wide_negate(unsigned_quotient), width,
+            )
+            result_remainder = self._wide_mux_value(
+                left_sign, unsigned_remainder,
+                self._wide_negate(unsigned_remainder), width,
+            )
+        else:
+            result_quotient, result_remainder = self._wide_unsigned_divmod(
+                left, right,
+            )
+        return result_quotient if quotient else result_remainder
+
     def _static_shift(self, value, distance, fill):
         width = value.width
         distance = max(-width, min(distance, width))
@@ -1399,31 +1596,75 @@ class YosysToTCMapper:
             out = self.g.sub(a, b, y_w)
         elif ctype == "$mul":
             if not TARGET.supports_component("mul", {"width": y_w}):
-                self._unsupported_wide(ctype, "wide multiplication is not implemented", logical_width=y_w)
-            a = self.resolve_bits(conns["A"], y_w, signed=a_signed)
-            b = self.resolve_bits(conns["B"], y_w, signed=b_signed)
-            out = self.g.mul(a, b, y_w)
+                a = self.resolve_value(conns["A"], y_w, signed=a_signed)
+                b = self.resolve_value(conns["B"], y_w, signed=b_signed)
+                out = self._wide_multiply(
+                    a, b, y_w, a_signed, b_signed,
+                )
+            else:
+                a = self.resolve_bits(conns["A"], y_w, signed=a_signed)
+                b = self.resolve_bits(conns["B"], y_w, signed=b_signed)
+                out = self.g.mul(a, b, y_w)
         elif ctype in ("$div", "$mod"):
             op_w = max(len(conns["A"]), len(conns["B"]), y_w)
             if not TARGET.supports_component(ctype[1:], {"width": op_w}):
-                self._unsupported_wide(ctype, "wide division/remainder is not implemented", logical_width=op_w)
-            a = self.resolve_bits(conns["A"], op_w, signed=a_signed)
-            b = self.resolve_bits(conns["B"], op_w, signed=b_signed)
-            if a_signed and b_signed:
-                sa = self.g.slice(a, op_w - 1, 1)
-                sb = self.g.slice(b, op_w - 1, 1)
-                abs_a = self.g.mux(sa, a, self.g.neg(a, op_w), bits=op_w)
-                abs_b = self.g.mux(sb, b, self.g.neg(b, op_w), bits=op_w)
-                if ctype == "$div":
-                    q = self.g.div(abs_a, abs_b, op_w)
-                    q_neg = self.g.xor1(sa, sb)
-                    res = self.g.mux(q_neg, q, self.g.neg(q, op_w), bits=op_w)
+                sign_extended64 = (
+                    op_w == PHYSICAL_WORD_WIDTH + 1
+                    and a_signed and b_signed
+                    and len(conns["A"]) == op_w and len(conns["B"]) == op_w
+                    and conns["A"][-1] == conns["A"][-2]
+                    and conns["B"][-1] == conns["B"][-2]
+                )
+                if sign_extended64:
+                    div_width = PHYSICAL_WORD_WIDTH
+                    a = self.resolve_bits(
+                        conns["A"][:div_width], div_width, signed=True,
+                    )
+                    b = self.resolve_bits(
+                        conns["B"][:div_width], div_width, signed=True,
+                    )
+                    sa = self.g.slice(a, div_width - 1, 1)
+                    sb = self.g.slice(b, div_width - 1, 1)
+                    abs_a = self.g.mux(sa, a, self.g.neg(a, div_width), bits=div_width)
+                    abs_b = self.g.mux(sb, b, self.g.neg(b, div_width), bits=div_width)
+                    if ctype == "$div":
+                        q = self.g.div(abs_a, abs_b, div_width)
+                        q_neg = self.g.xor1(sa, sb)
+                        res = self.g.mux(q_neg, q, self.g.neg(q, div_width), bits=div_width)
+                    else:
+                        r = self.g.mod(abs_a, abs_b, div_width)
+                        res = self.g.mux(sa, r, self.g.neg(r, div_width), bits=div_width)
                 else:
-                    r = self.g.mod(abs_a, abs_b, op_w)
-                    res = self.g.mux(sa, r, self.g.neg(r, op_w), bits=op_w)
+                    a = self.resolve_value(conns["A"], op_w, signed=a_signed)
+                    b = self.resolve_value(conns["B"], op_w, signed=b_signed)
+                    res = self._wide_divmod(
+                        a, b, op_w, a_signed and b_signed,
+                        quotient=ctype == "$div",
+                    )
+                out = (self._resize_value(
+                    WideValue.from_signals(((res, div_width),)),
+                    y_w, signed=a_signed and b_signed,
+                )
+                       if sign_extended64 else
+                       self._resize_value(res, y_w, signed=a_signed and b_signed))
             else:
-                res = self.g.div(a, b, op_w) if ctype == "$div" else self.g.mod(a, b, op_w)
-            out = self._resize(res, op_w, y_w, signed=a_signed and b_signed)
+                a = self.resolve_bits(conns["A"], op_w, signed=a_signed)
+                b = self.resolve_bits(conns["B"], op_w, signed=b_signed)
+                if a_signed and b_signed:
+                    sa = self.g.slice(a, op_w - 1, 1)
+                    sb = self.g.slice(b, op_w - 1, 1)
+                    abs_a = self.g.mux(sa, a, self.g.neg(a, op_w), bits=op_w)
+                    abs_b = self.g.mux(sb, b, self.g.neg(b, op_w), bits=op_w)
+                    if ctype == "$div":
+                        q = self.g.div(abs_a, abs_b, op_w)
+                        q_neg = self.g.xor1(sa, sb)
+                        res = self.g.mux(q_neg, q, self.g.neg(q, op_w), bits=op_w)
+                    else:
+                        r = self.g.mod(abs_a, abs_b, op_w)
+                        res = self.g.mux(sa, r, self.g.neg(r, op_w), bits=op_w)
+                else:
+                    res = self.g.div(a, b, op_w) if ctype == "$div" else self.g.mod(a, b, op_w)
+                out = self._resize(res, op_w, y_w, signed=a_signed and b_signed)
 
         # --- Bitwise (with Rotate Idiom Detection on $or!) ---
         elif ctype == "$and":

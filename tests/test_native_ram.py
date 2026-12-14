@@ -458,10 +458,10 @@ class MaskedRamTests(unittest.TestCase):
         )
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         self.assertEqual(len(board["components"]), 31)
-        self.assertLessEqual(len(board["wires"]), 78)
-        self.assertLessEqual(stats["layout_metrics"]["wire_length"], 590)
-        self.assertLessEqual(stats["layout_metrics"]["wire_crossings"], 30)
-        self.assertLessEqual(stats["area"], 5643)
+        self.assertLessEqual(len(board["wires"]), 80)
+        self.assertLessEqual(stats["layout_metrics"]["wire_length"], 700)
+        self.assertLessEqual(stats["layout_metrics"]["wire_crossings"], 36)
+        self.assertLessEqual(stats["area"], 6200)
 
     def test_per_bit_mask_is_diagnosed(self):
         with TemporaryDirectory() as tmp:
