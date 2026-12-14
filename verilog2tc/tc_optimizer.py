@@ -2,6 +2,8 @@
 from collections import Counter
 from dataclasses import replace
 
+from .tc_control import ControlPass
+from .tc_logic import LogicTrees, known_bits, logic_depth, simplify_known
 from .tc_wide import PHYSICAL_WORD_WIDTH as WORD
 
 
@@ -109,17 +111,27 @@ class TCOptimizer:
         """Revisit rewritten consumers in topological order, then prune dead cones."""
         graph = graph.prune_unused()
         before = len(graph.nodes)
+        depth = logic_depth(graph)
         passes = 0
         for _ in range((0, 1, 6)[self.level]):
             passes += 1
             graph, changed = self._round(graph)
             if not changed:
                 break
+        if self.level == 2:
+            gates = Counter(n["kind"] for n in graph.nodes)
+            graph, _ = self._round(graph, balance=True)
+            passes += 1
+            for kind in ("and_3_bit", "or_3_bit"):
+                extra = sum(n["kind"] == kind for n in graph.nodes) - gates[kind]
+                if extra > 0:
+                    self.counts[kind] += extra
         graph.optimizer_report = dict(level=self.level, rounds=passes, rewrites=dict(self.counts),
+                                      depth_before=depth, depth_final=logic_depth(graph),
                                       after_lowering=before, final=len(graph.nodes))
         return graph
 
-    def _round(self, g):
+    def _round(self, g, *, balance=False):
         uses = Counter(src for node in g.nodes for src in node["inputs"])
         aliases = {}
         # Only nodes interned by TCNetlist._comb are pure. Registers, RAM,
@@ -131,19 +143,40 @@ class TCOptimizer:
                        for chunk in group.chunks for i in chunk.components)
         order = {}
         original_size = len(g.nodes)
-        for i in g.topo_order():
+        topo = g.topo_order()
+        facts = known_bits(g, topo) if self.level == 2 and not balance else None
+        control = ControlPass(g, topo, pure, grouped, uses, self.counts, facts) if facts else None
+        trees = LogicTrees(g, pure, grouped, uses, self.counts) if balance else None
+        for i in topo:
             if i not in pure:
+                if trees:
+                    trees.record_depth(i, i)
                 continue
             n = g.nodes[i]
             args = [aliases.get(src, src) for src in n["inputs"]]
             start = len(g.nodes)
             protected = i in grouped or any(g.nodes[src]["kind"].startswith("switch_") for src in args)
-            out = None if protected else self._fold(g, n, args, uses)
+            out = None
+            if not protected:
+                if trees:
+                    out = trees.rewrite(i, aliases)
+                else:
+                    if facts:
+                        out = simplify_known(g, i, facts)
+                        if out is not None:
+                            out = aliases.get(out, out)
+                            self.counts["known_bits"] += 1
+                        else:
+                            out = control.rewrite(i, args, aliases)
+                    if out is None:
+                        out = self._fold(g, n, args, uses)
             if out is None and args != n["inputs"]:
                 # Reuse existing constant folding, identities and global value numbering.
                 out = g._comb(n["kind"], n["bits"], args, n["settings"],
                               n["custom_string"], n["out_bits"])
                 self.counts["rebuild"] += 1
+            if trees:
+                trees.record_depth(i, i if out is None else out)
             if out is not None and out != i:
                 assert g.out_width(out) == n["out_bits"]
                 aliases[i] = out

@@ -115,3 +115,55 @@ class TCOptimizerTests(unittest.TestCase):
                 board = parse_circuit_bytes((path/"circuit.data").read_bytes())
                 self.assertFalse({"rol", "ror"} & {c["kind"] for c in board["components"]})
                 self.assertTrue((path/"layout_debug"/"optimizer.json").exists())
+
+    def test_known_bits_across_mux_concat_shift_and_comparison(self):
+        g = TCNetlist(optimize=True)
+        x = g.cc_input(4, "x")
+        s = g.cc_input(1, "s")
+        a = g.concat2(x, g.const(0, 4))
+        b = g.lsl(a, g.const(1, 3), 8)
+        value = g.mux(s, a, b, 8)
+        g.cc_output(g.andw(value, g.const(31, 8), 8), 8, "masked")
+        g.cc_output(g.slice(value, 5, 3), 3, "zero")
+        g.cc_output(g.eq(value, g.const(64, 8), 8), 1, "impossible")
+        g.cc_output(g.orw(g.orw(value, g.const(128, 8), 8), g.const(128, 8), 8), 8, "set")
+        opt = TCOptimizer().run(g)
+        self.assertGreaterEqual(opt.optimizer_report["rewrites"]["known_bits"], 3)
+        self.assertFalse({"and_word", "equal", "static_indexer"} & {n["kind"] for n in opt.nodes})
+        for i in range(32):
+            inp = dict(x=i >> 1, s=i & 1)
+            self.assertEqual(g.step(inp)[0], opt.step(inp)[0])
+
+    def test_balance_share_and_fuse(self):
+        from functools import reduce
+        g = TCNetlist(optimize=True)
+        a = [g.cc_input(1, f"x{i}") for i in range(10)]
+        g.cc_output(reduce(g.or1, a[2:7]), 1, "sub")
+        g.cc_output(reduce(g.or1, a), 1, "all")
+        g.cc_output(reduce(g.and1, a), 1, "and")
+        g.cc_output(reduce(g.xor1, a + [a[3], a[5]]), 1, "parity")
+        baseline = TCOptimizer(1).run(g)
+        opt = TCOptimizer().run(g)
+        report = opt.optimizer_report
+        self.assertGreater(report["rewrites"]["reuse_group"], 0)
+        self.assertLess(report["depth_final"], report["depth_before"])
+        self.assertLess(len(opt.nodes), len(baseline.nodes))
+        self.assertTrue({"or_3_bit", "and_3_bit"} <= {n["kind"] for n in opt.nodes})
+        for i in range(1024):
+            inp = {f"x{j}": (i >> j) & 1 for j in range(10)}
+            self.assertEqual(g.step(inp)[0], opt.step(inp)[0])
+
+    def test_merge_masks_preserves_overlapping_conditions_and_shared_mux(self):
+        from functools import reduce
+        g = TCNetlist(optimize=True)
+        inputs = [g.cc_input(1, f"x{i}") for i in range(7)]
+        masks = [g.mux(x, g.const(0, 5), g.const(c, 5), 5)
+                 for x, c in zip(inputs, [3, 5, 3, 5, 3, 3, 5])]
+        g.cc_output(masks[0], 5, "keep")
+        g.cc_output(reduce(lambda a, b: g.orw(a, b, 5), masks), 5, "y")
+        opt = TCOptimizer().run(g)
+        self.assertEqual(opt.optimizer_report["rewrites"]["merge_masks"], 4)
+        self.assertEqual(sum(n["kind"] == "mux_word" for n in opt.nodes), 3)
+        for i in range(128):
+            inp = {f"x{j}": (i >> j) & 1 for j in range(7)}
+            self.assertEqual(g.step(inp)[0], opt.step(inp)[0])

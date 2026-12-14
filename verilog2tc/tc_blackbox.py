@@ -226,7 +226,10 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose, *, extre
         # Keep consumer clustering for one more widening step. Switching
         # to source order can congest the same cut even at larger gaps.
         retries.append((5, 4))
-        schedule = [(gap, True) for gap in retries] + schedule[-2:]
+        # Try the widest horizontal pitch with both orderings. A balanced
+        # reduction tree can need more space between successive columns.
+        widest = schedule[-1][0]
+        schedule = [(gap, True) for gap in retries] + schedule[-2:] + [(widest, True)]
     else:
         pitches = []
     trials = [(p, True, True) for p in pitches]

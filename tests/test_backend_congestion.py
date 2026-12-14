@@ -24,7 +24,9 @@ class DecoderBackends(unittest.TestCase):
              for name in ("Decoder.sv", "ImmGen.sv")]
 
     def test_canvas_planning_depends_on_real_target(self):
-        graph, _ = map_yosys_to_tc(*run_yosys_to_json(self.files, "Decoder"))
+        # The balanced O2 tree fits on one row. Keep the original long chain
+        # here to exercise the target-dependent folding path.
+        graph, _ = map_yosys_to_tc(*run_yosys_to_json(self.files, "Decoder"), opt_level=0)
         recognition = recognize(graph)
         config = ConfigResolver.resolve(mode="channels").config
         folded = schematic_plan(graph, recognition, config)
