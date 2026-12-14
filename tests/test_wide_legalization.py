@@ -57,7 +57,7 @@ class WideLegalizationTests(unittest.TestCase):
         self.assertEqual(stats["verification"]["cycles_verified"], 24)
 
     def test_wide_mul_div_mod_cross_limb_boundaries(self):
-        for width in (65, 128):
+        for width in (65, 128, 129):
             with self.subTest(width=width):
                 graph = map_hdl(f"""
                     module top(input [{width-1}:0] a, b,
@@ -73,14 +73,17 @@ class WideLegalizationTests(unittest.TestCase):
                     (1, 1),
                     ((1 << 64) | 3, (1 << 32) | 7),
                     (mask, 3),
+                    (mask, 1 << 64),
+                    (mask, 1 << (width - 1)),
+                    (mask, 0),
                     (0x9E3779B97F4A7C15 << (width - 64), 0x123456789ABCDEF),
                 ]
                 for a, b in vectors:
                     result, _, _ = graph.step_logical({"a": a, "b": b})
                     self.assertEqual(result, {
                         "p": (a * b) & mask,
-                        "q": a // b,
-                        "r": a % b,
+                        "q": a // b if b else mask,
+                        "r": a % b if b else a,
                     })
                 self.assertEqual(
                     graph.validate_physical_widths()["maximum_physical_width"], 64,
@@ -116,6 +119,31 @@ class WideLegalizationTests(unittest.TestCase):
                 "q": quotient & mask,
                 "r": remainder & mask,
             })
+
+    def test_widened_signed_64_bit_division_preserves_positive_overflow_bit(self):
+        graph = map_hdl("""
+            module top(input signed [63:0] a, b, output signed [128:0] p, q, r);
+                wire signed [64:0] a_ext = {a[63], a};
+                wire signed [64:0] b_ext = {b[63], b};
+                assign p = a * b;
+                assign q = a_ext / b_ext;
+                assign r = a_ext % b_ext;
+            endmodule
+        """)
+        mask = (1 << 129) - 1
+        for a, b in ((-(1 << 63), -1), (-(1 << 63), 1), (-7, 3), (7, -3), (7, 0), (-7, 0)):
+            if b:
+                q = abs(a) // abs(b)
+                if (a < 0) != (b < 0):
+                    q = -q
+            else:
+                q = 1 if a < 0 else -1
+            self.assertEqual(graph.step_logical({"a": a & ((1 << 64) - 1),
+                                                 "b": b & ((1 << 64) - 1)})[0], {
+                "p": (a * b) & mask, "q": q & mask, "r": (a - q * b) & mask,
+            })
+        self.assertEqual(sum(node["kind"] == "div" for node in graph.nodes), 1)
+        self.assertEqual(sum(node["kind"] == "mod" for node in graph.nodes), 1)
 
     def test_register_chunks_share_reset_enable_and_clock(self):
         graph = map_hdl("""
