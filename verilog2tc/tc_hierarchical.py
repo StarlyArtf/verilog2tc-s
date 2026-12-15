@@ -226,7 +226,7 @@ def _validate_package(name, top_kind, layout_mode):
 
 def export_hierarchy(design: dict, top: str, output: Path, name: str,
                      config: LayoutConfig | None = None, *, top_kind: str = "foundry",
-                     layout_mode: str = "auto", opt_level: int | str = 2,
+                     layout_mode: str = "pcl", opt_level: int | str = 2,
                      field_decode: bool = False, pins: HierarchyPins | None = None) -> Export:
     """Export one definition per elaborated variant and a board or placeable root."""
     _validate_package(name, top_kind, layout_mode)
@@ -265,7 +265,7 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
     return _write_package(root, built, output, name, top_kind, "preserve")
 
 
-def export_auto_hierarchy(graph, clocks, output, name, config, *, top_kind, layout_mode,
+def export_auto_hierarchy(graph, clocks, output, name, config, *, top_kind, layout_mode="pcl",
                           verbose=False, pins: HierarchyPins | None = None):
     """Package physical combinational partitions of a mapped, flat graph."""
     _validate_package(name, top_kind, layout_mode)

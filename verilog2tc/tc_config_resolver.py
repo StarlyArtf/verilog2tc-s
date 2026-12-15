@@ -146,7 +146,7 @@ class ConfigResolver:
             raise ValueError(f"Unknown CLI config override: {sorted(unknown_cli)[0]}")
 
         config = LayoutConfig()
-        if mode in {"auto", "topology"}:
+        if mode == "topology":
             config = replace(
                 config,
                 geometry=replace(config.geometry, adaptive_space=True),
@@ -245,7 +245,7 @@ class ConfigResolver:
             f"optimization.routing.weights.{item.name}"
             for item in fields(resolved.config.routing.weights)
         )
-        if mode in {"auto", "topology"}:
+        if mode == "topology":
             paths.update(
                 f"topology.{item.name}"
                 for item in fields(resolved.config.topology)

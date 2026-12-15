@@ -39,7 +39,7 @@ class LayoutRecoveryTests(unittest.TestCase):
     def test_split_bank_preserves_pitch_and_provenance(self):
         g = split_bank()
         original = g.instance_paths.copy()
-        config = ConfigResolver.resolve(mode="auto").config
+        config = ConfigResolver.resolve(mode="pcl").config
         recognition = recognize(g)
         for strategy in ("balanced", "connectivity"):
             plan = hierarchy_floorplan(g, recognition, config, strategy=strategy)
@@ -105,7 +105,7 @@ class LayoutRecoveryTests(unittest.TestCase):
 
     def test_impossible_order_skips_spacing_retries(self):
         g = split_bank()
-        plan = hierarchy_floorplan(g, recognize(g), ConfigResolver.resolve(mode="auto").config)
+        plan = hierarchy_floorplan(g, recognize(g), ConfigResolver.resolve(mode="pcl").config)
         bank = next(item for item in recognize(g).structures if item.kind == "register_bank")
         a, b = bank.nodes[1:3]
         plan.slots[a], plan.slots[b] = plan.slots[b], plan.slots[a]
@@ -126,7 +126,7 @@ class LayoutRecoveryTests(unittest.TestCase):
             return route_channels(*args, **kwargs)
 
         g = split_bank()
-        plan = hierarchy_floorplan(g, recognize(g), ConfigResolver.resolve(mode="auto").config)
+        plan = hierarchy_floorplan(g, recognize(g), ConfigResolver.resolve(mode="pcl").config)
         with patch("verilog2tc.tc_hierarchy_regions.hierarchy_floorplan", return_value=plan), \
              patch("verilog2tc.tc_route.route_channels", side_effect=transient):
             route_and_emit(g, layout="channels", verbose=False)

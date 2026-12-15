@@ -858,7 +858,7 @@ def prepare_module(graph, custom_id, description, config, target, layout_mode, p
 @budget_entry
 def render_module(
     graph, instances: list[Instance], custom_id: int, description: str, config: LayoutConfig,
-    *, architecture: bool = False, layout_mode: str = "auto", pins=None, prepared=None,
+    *, architecture: bool = False, layout_mode: str = "pcl", pins=None, prepared=None,
 ) -> tuple[bytes, dict]:
     """Lay out gates, then connect their boundary terminals to real chip pins."""
     if architecture and pins:

@@ -25,7 +25,7 @@ class PinConstraintTests(unittest.TestCase):
         pins = {"a": pin([0, -4], "vertical", "top"),
                 "b": pin([4, 0], "horizontal", "right"),
                 "y": pin([0, 4], "edge", "bottom", "output")}
-        for mode in ("auto", "maze", "pcl", "pcl-ex", "channels", "topology"):
+        for mode in ("maze", "pcl", "pcl-ex", "channels", "topology"):
             with self.subTest(layout=mode):
                 blob, stats = route_and_emit(self.graph(), layout=mode, locked_pins=pins,
                                              fallback="strict", verbose=False)

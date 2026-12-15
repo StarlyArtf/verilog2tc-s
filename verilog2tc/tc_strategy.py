@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 
 from .tc_search_budget import timed
+from .tc_layout_config import LAYOUT_MODES, canonical_layout
 from .tc_primitives import DECODER_PIN, SEQ_KINDS
 from .tc_regions import RIGID, selected_regions
 from .tc_layout_metrics import placement_cost
@@ -69,13 +70,13 @@ def search_plan(graph, recognition, config, mode, fallback, *, reserve_tracks=Fa
     size = len(graph.nodes)
     small = size <= config.topology.flat_leaf_component_limit
     features = network_features(graph, recognition, config)
-    rigid = any(s.kind in {"register_bank", "carry_chain", "repeat", "mux_tree"}
-                for s in recognition.structures)
+    if canonical_layout(mode) not in LAYOUT_MODES:
+        raise ValueError(f"Unknown layout mode: {mode}")
     ram = any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes)
     decoder = any(n["kind"] == DECODER_PIN for n in graph.nodes)
     if reserve_tracks:
-        if mode not in ("pcl", "auto", "channels"):
-            raise ValueError("Track reservation requires pcl or auto")
+        if mode not in ("pcl", "channels"):
+            raise ValueError("Track reservation requires pcl")
         return SearchPlan(("pcl",), 1, "reserved routing tracks", features, pcl_columns=True)
     if mode == "pcl-ex":
         if ram:
@@ -87,59 +88,17 @@ def search_plan(graph, recognition, config, mode, fallback, *, reserve_tracks=Fa
     if mode == "pcl":
         return SearchPlan(("pcl",), 1, "Producer-Consumer Layout trunks and ordered taps", features)
     if ram or decoder:
-        if mode != "auto" and fallback != "adaptive":
+        if fallback != "adaptive":
             raise ValueError("Native RAM stacks and multi-output pins require PCL placement")
         return SearchPlan(("pcl",), 1, "native memory and decoder pin ownership", features,
                           pcl_columns=not (ram and decoder))
 
-    if mode != "auto":
-        engines = [mode]
-        if fallback == "adaptive":
-            engines.append("pcl")
-            if small and mode != "maze":
-                engines.append("maze")
-        return SearchPlan(tuple(engines), 1, "explicit placement backend", features, pcl_columns=True)
-
-    regions = list(selected_regions(recognition.root))
-    mixed = any(s.kind in RIGID for s in regions) and any(s.kind not in RIGID for s in regions)
-    if config.effort == "fast":
-        engines = ("pcl",) if not small or rigid else ("maze", "pcl")
-        reason = "single low-cost solution"
-    elif mixed:
-        engines = ("pcl", "topology")
-        reason = "shared grid for rigid and flexible regions"
-    elif small:
-        engines = ("topology", "pcl", "maze")
-        reason = "local patterns and pin growth"
-    elif ((features["high_fanout_nets"] >= 2 or features["max_fanout"] >= 12)
-          and features["fanout_pressure"] >= .08
-          and features["combinational_fraction"] >= .8
-          and features["rigid_component_fraction"] < .15
-          and features["routing_search_budget"] >= features["minimum_maze_budget"]):
-        # Detailed search is worthwhile when a large flat design concentrates
-        # connectivity in a few shared networks and enough budget is available.
-        engines = ("maze", "pcl", "topology")
-        reason = "large combinational shared-fanout pressure"
-    elif features["rigid_component_fraction"] >= .25:
-        engines = ("topology", "pcl")
-        reason = "rigid repeated structure dominates placement"
-    else:
-        # A large flat design should not pay for a whole-board maze.
-        engines = ("pcl", "topology")
-        reason = "bounded column folding for large designs"
-    if config.effort == "thorough" and rigid and not mixed:
-        engines = ("topology", "pcl") if small else (
-            "pcl", "topology")
-    if fallback != "adaptive":
-        engines = engines[:1]
-    compare = {"fast": 1, "normal": 1, "thorough": 3 if small else 2}[config.effort]
-    # Mixed rigid/flexible circuits need at least two backbones: PCL
-    # protects local templates, while topology often provides the better
-    # pin-driven frame. Local portfolio trials then refine the winner.
-    if mixed and config.effort == "normal":
-        compare = max(compare, 2)
-    return SearchPlan(engines, min(compare, len(engines)), reason, features,
-                      pcl_columns=mixed or rigid or not small or bool(graph.instance_paths))
+    engines = [mode]
+    if fallback == "adaptive":
+        engines.append("pcl")
+        if small and mode != "maze":
+            engines.append("maze")
+    return SearchPlan(tuple(engines), 1, "explicit placement backend", features, pcl_columns=True)
 
 
 def candidate_cost(metrics, config, component_count):

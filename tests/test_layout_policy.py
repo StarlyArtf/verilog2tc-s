@@ -23,7 +23,7 @@ from verilog2tc.tc_workshop import WorkshopError
 
 
 class LayoutPolicyTests(unittest.TestCase):
-    def test_auto_uses_network_pressure_and_budget_for_large_designs(self):
+    def test_pcl_keeps_backend_under_high_network_pressure(self):
         graph = TCNetlist("large_shared_fanout")
         source = graph.cc_input(1, "source")
         shared = graph.not1(source)
@@ -31,14 +31,14 @@ class LayoutPolicyTests(unittest.TestCase):
             graph.cc_output(shared, 1, f"y{index}")
         recognition = recognize(graph)
         config = replace(
-            ConfigResolver.resolve(mode="auto").config,
+            ConfigResolver.resolve(mode="pcl").config,
             topology=replace(
-                ConfigResolver.resolve(mode="auto").config.topology,
+                ConfigResolver.resolve(mode="pcl").config.topology,
                 flat_leaf_component_limit=96,
             ),
         )
-        selected = search_plan(graph, recognition, config, "auto", "adaptive")
-        self.assertEqual(selected.engines[0], "maze")
+        selected = search_plan(graph, recognition, config, "pcl", "adaptive")
+        self.assertEqual(selected.engines, ("pcl",))
         self.assertEqual(float(selected.features["combinational_fraction"]), 1.0)
         self.assertGreater(selected.features["fanout_pressure"], 1)
         low_budget = replace(
@@ -47,7 +47,7 @@ class LayoutPolicyTests(unittest.TestCase):
                 config.optimization, routing_search_budget=4000,
             ),
         )
-        bounded = search_plan(graph, recognition, low_budget, "auto", "adaptive")
+        bounded = search_plan(graph, recognition, low_budget, "pcl", "adaptive")
         self.assertEqual(bounded.engines[0], "pcl")
         self.assertNotIn("maze", bounded.engines)
 
@@ -91,11 +91,11 @@ class LayoutPolicyTests(unittest.TestCase):
         self.assertEqual(debug["candidates"][-1]["name"], "topology-feedback")
         self.assertTrue(debug["candidates"][-1]["actual_routing"])
 
-    def test_auto_cli_and_api_use_feedback(self):
+    def test_explicit_topology_cli_and_api_use_feedback(self):
         with patch("verilog2tc.cli.compile_verilog_to_tc") as compile_board:
-            self.assertEqual(main(["test.v", "-o", "out"]), 0)
+            self.assertEqual(main(["test.v", "-o", "out", "-l", "topology"]), 0)
             self.assertTrue(compile_board.call_args.kwargs["topology_feedback"])
-        _, stats = route_and_emit(mux8(), verbose=False)
+        _, stats = route_and_emit(mux8(), layout="topology", topology_feedback=True, verbose=False)
         trace = stats["adaptive_topology"]
         self.assertGreater(trace["board_trials"], 0)
         self.assertLessEqual(trace["board_trials"], trace["board_trial_limit"])
@@ -208,14 +208,12 @@ class LayoutPolicyTests(unittest.TestCase):
         short["congestion"] = dict(short["congestion"], channel_overflow_count=1)
         self.assertLess(candidate_cost(long, cfg, count), candidate_cost(short, cfg, count))
 
-    def test_feedback_shared_across_auto_engines(self):
+    def test_thorough_default_stays_on_pcl(self):
         config = replace(LayoutConfig(), effort="thorough")
         _, stats = route_and_emit(mux8(), config=config, verbose=False)
         report = stats["search"]
-        self.assertGreater(len(report["attempts"]), 1)
-        trials = sum(t["board_trials"] for t in report["feedback_trials"])
-        self.assertGreater(trials, 0)
-        self.assertLessEqual(trials, 4)
+        self.assertEqual(len(report["attempts"]), 1)
+        self.assertFalse(report.get("feedback_trials"))
         self.assertEqual(stats["layout_metrics"]["score"],
                          min(a["rank"][1] for a in report["attempts"] if "rank" in a))
 
@@ -243,18 +241,17 @@ class LayoutPolicyTests(unittest.TestCase):
         self.assertIn(original[0], repaired.equidistant_y)
         self.assertEqual(repaired.slots, first.slots)
 
-    def test_auto_fast_does_not_start_physical_feedback(self):
+    def test_pcl_fast_does_not_start_physical_feedback(self):
         with patch("verilog2tc.tc_adaptive_topology.select_adaptive_board") as search:
             _, stats = route_and_emit(mux8(), config=replace(LayoutConfig(), effort="fast"), verbose=False)
         search.assert_not_called()
-        self.assertEqual(stats["adaptive_topology"]["board_trials"], 0)
-        self.assertEqual(stats["adaptive_topology"]["reason"], "fast_auto_no_extra_routing")
+        self.assertNotIn("adaptive_topology", stats)
 
     def test_refinement_timeout_keeps_verified_export(self):
         from verilog2tc.tc_search_budget import PhaseTimeout
         with patch("verilog2tc.tc_adaptive_topology.select_adaptive_board",
                    side_effect=PhaseTimeout("refinement time budget exhausted")):
-            _, stats = route_and_emit(mux8(), verbose=False)
+            _, stats = route_and_emit(mux8(), layout="topology", topology_feedback=True, verbose=False)
         report = stats["search"]
         self.assertEqual(report["rejections"][-1]["code"], "budget")
         self.assertIn("feedback_rollback", report["fallback_scopes"])

@@ -1179,7 +1179,7 @@ def route_and_emit(
     custom_id: int | None = None,
     description: str = "",
     verbose: bool = True,
-    layout: str = "auto",
+    layout: str = "pcl",
     config: LayoutConfig | None = None,
     debug: dict | None = None,
     use_provenance: bool = True,
@@ -1204,10 +1204,8 @@ def route_and_emit(
             locked_pins = None
     if locked_pins:
         topology_feedback = False  # The optional whole-board feedback pass may move port rows.
-    if topology_feedback is None:
-        topology_feedback = layout == "auto"
-    if topology_feedback and layout not in {"auto", "topology"}:
-        raise ValueError("Physical feedback requires auto or topology layout")
+    if topology_feedback and layout != "topology":
+        raise ValueError("Physical feedback requires topology layout")
     if not g.nodes:
         raise ValueError("Cannot lay out an empty module")
     from .tc_config_resolver import ConfigResolver
@@ -1222,7 +1220,7 @@ def route_and_emit(
         custom_id = 0
     config = replace(config or ConfigResolver.resolve(mode=layout).config, canvas_target=target)
     if fallback is None:
-        fallback = "adaptive" if layout in {"auto", "topology"} else "local"
+        fallback = "adaptive" if layout == "topology" else "local"
     if fallback not in {"strict", "local", "adaptive"}:
         raise ValueError(f"Unknown fallback policy: {fallback}")
     if fallback == "strict":
@@ -1265,7 +1263,7 @@ def route_and_emit(
                             nets, recognition, _affinity_level, feedback_available,
                             reserved=reserved and engine == "pcl", interface=interface,
                             pcl_columns=plan.pcl_columns and engine == "pcl",
-                            locked_pins=locked_pins, automatic=layout == "auto",
+                            locked_pins=locked_pins,
                             allow_global_relayout=fallback == "adaptive",
                         )
                     break
@@ -1315,9 +1313,7 @@ def route_and_emit(
         if best is None or rank < best[0]:
             best = rank, engine, blob, stats, trial
         successes += 1
-        # Auto can still find an unchanged interface on a later allowed backend.
-        seek_original = layout == "auto" and elastic and best[3]["canvas"]["pin_movement"]["count"] > 0
-        if (successes >= plan.compare and not seek_original) or budget.exhausted & {"routing", "placement"}:
+        if successes >= plan.compare or budget.exhausted & {"routing", "placement"}:
             break
     report["budget"] = budget.report()
     if best is None:
@@ -1330,7 +1326,7 @@ def route_and_emit(
     _, engine, blob, stats, trial = best
     topology = trial["trace"].get("topology", {})
     scopes = []
-    if (engine != canonical_layout(layout) if layout != "auto" else "error" in report["attempts"][0]):
+    if engine != canonical_layout(layout):
         scopes.append("engine_switch")
     if topology.get("topology_channel_fallback"):
         scopes.append("global_relayout")
@@ -1388,7 +1384,7 @@ def route_and_emit(
 
 
 def _emit_strategy(g, custom_id, description, verbose, layout, config, requested,
-                   nets, recognition, _affinity_level, topology_feedback, *, automatic,
+                   nets, recognition, _affinity_level, topology_feedback, *,
                    allow_global_relayout, locked_pins=None, interface=None, reserved=False, pcl_columns=False):
     from .tc_geometry import layout_footprint
     from .tc_validation import layout_components, physical_components
@@ -1555,7 +1551,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         if config.layout.style != "hierarchical" or any(
                 item.kind in {"carry_chain", "register_bank", "repeat"} for item in recognition.structures):
             width = max(3, min(32, round(math.sqrt(len(g.nodes)) * .86)))
-            if automatic:
+            if not reserved and not pcl_columns:
                 plans.append(("regional-columns", width))
                 if recognition.regions and config.effort != "fast":
                     plans.append(("regional-guided", width))
@@ -1632,7 +1628,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                         if name.startswith("regional-standard"):
                             # Retain the standard neighbourhood when expanding a greedy search.
                             from .tc_config_resolver import ConfigResolver
-                            limit = ConfigResolver.resolve(mode="auto").config.placement.candidate_limit
+                            limit = ConfigResolver.resolve(mode="pcl").config.placement.candidate_limit
                             if placement.candidate_limit <= limit:
                                 continue
                             placement = replace(placement, candidate_limit=limit)
@@ -1733,7 +1729,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 rejected.append({"candidate": f"{choice.name}+refine", "error": str(error),
                                  "stage": "refinement", "action": "retain_candidate"})
         requested["placement_seconds"] = placement_time
-        if automatic and candidates and config.effort != "fast" and config.hierarchy.local_fallback:
+        if not reserved and not pcl_columns and candidates and config.effort != "fast" and config.hierarchy.local_fallback:
             from .tc_region_physical import refine_units
             base = min(candidates, key=lambda c: (c.score, c.name))
             if "regional" in base.trace:
@@ -1748,11 +1744,16 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             # Both PCL strategies share one candidate pool and phase budget.
             # A failed alternative must never discard an already legal placement.
             methods = [("products", generate_products), ("columns", generate_columns)]
-            if pcl_columns:
+            # Keep mixed rigid/flexible regions on a shared PCL column grid.
+            from .tc_regions import RIGID, selected_regions
+            kinds = {r.kind for r in selected_regions(recognition.root)}
+            decoder = any(n["kind"] == DECODER_PIN for n in g.nodes)
+            mixed = not decoder and bool(kinds & RIGID and kinds - RIGID)
+            if pcl_columns or mixed:
                 methods.reverse()
-            compare = automatic and config.effort == "thorough"
-            can_retry = automatic or allow_global_relayout
-            if any(node["kind"] == DECODER_PIN for node in g.nodes):
+            compare = not pcl_columns and config.effort == "thorough"
+            can_retry = allow_global_relayout or (mixed and not pcl_columns and config.hierarchy.local_fallback)
+            if decoder:
                 methods = methods[:1]  # Decoder pads need product or reserved ownership.
             for index, (strategy, generate_candidates) in enumerate(methods):
                 if index and not (compare or (can_retry and not candidates)):
@@ -1847,8 +1848,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         # All previously evaluated boards remain eligible for strict readback.
         rejected.append({"candidate": layout, "stage": "search", "error": str(error),
                          "code": "budget", "action": "verify_existing" if candidates else "end_search"})
-    if (automatic and not reserved and candidates and config.hierarchy.local_fallback
-            and config.effort != "fast"):
+    if (layout == "pcl" and not pcl_columns and not reserved and not locked_pins
+            and candidates and config.hierarchy.local_fallback and config.effort != "fast"):
         from .tc_local_portfolio import apply_local_portfolio
 
         base = min(candidates, key=lambda candidate: (
@@ -1984,12 +1985,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         stable_signature = hashlib.sha256(json.dumps(
             [parsed["components"], parsed["wires"]], sort_keys=True,
         ).encode()).hexdigest()
-        if automatic and config.effort == "fast":
-            # A fast regional layout must not start an extra maze search.
-            feedback = {"selected": "stable", "status": "not_triggered",
-                        "reason": "fast_auto_no_extra_routing", "candidate_accepted": False,
-                        "board_trials": 0, "astar_expansions": 0, "stages": []}
-        elif layout == "topology" or (layout == "pcl" and "pcl" not in chosen.trace):
+        if layout == "topology" or (layout == "pcl" and "pcl" not in chosen.trace):
             from .tc_adaptive_topology import select_adaptive_board
 
             baseline_cost = verified_export[4]["score"]

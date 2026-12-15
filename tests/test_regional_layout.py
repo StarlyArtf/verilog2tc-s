@@ -68,7 +68,7 @@ class RegionalLayoutTests(unittest.TestCase):
 
     def test_fast_avoids_maze_and_explicit_channels_remain_available(self):
         graph = mixed_graph()
-        config = ConfigResolver.resolve(mode="auto", cli_overrides={"effort": "fast"}).config
+        config = ConfigResolver.resolve(mode="pcl", cli_overrides={"effort": "fast"}).config
         with patch.object(MazeRouter, "_route_net", side_effect=AssertionError("unexpected search")) as search:
             blob, stats = route_and_emit(graph, config=config, verbose=False)
             self.assertIn("regional", stats)
@@ -77,7 +77,7 @@ class RegionalLayoutTests(unittest.TestCase):
             search.assert_not_called()
 
     def test_thorough_keeps_standard_variant_under_same_backend(self):
-        config = ConfigResolver.resolve(mode="auto", cli_overrides={"effort": "thorough"}).config
+        config = ConfigResolver.resolve(mode="pcl", cli_overrides={"effort": "thorough"}).config
         debug = {}
         route_and_emit(mixed_graph(), config=config, fallback="local", verbose=False, debug=debug)
         variants = {c["regional"]["candidate_limit"] for c in debug["candidates"] if "regional" in c}

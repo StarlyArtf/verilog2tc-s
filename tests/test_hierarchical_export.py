@@ -29,7 +29,7 @@ class HierarchicalExportTests(unittest.TestCase):
             _has_combinational_cycle(components, shapes, wires)
         )
 
-    def test_auto_hierarchy_uses_macro_aware_bridge_candidates(self):
+    def test_pcl_hierarchy_uses_macro_aware_bridge_candidates(self):
         design = {"modules": {
             "leaf": {
                 "ports": {"a": port("input", [2]), "y": port("output", [3])},
@@ -53,7 +53,7 @@ class HierarchicalExportTests(unittest.TestCase):
             root = Path(scratch)
             export_hierarchy(
                 design, "top", root, "macro-aware",
-                layout_mode="auto", top_kind="architecture",
+                layout_mode="pcl", top_kind="architecture",
             )
             manifest = json.loads((root/"hierarchy.json").read_text(encoding="utf-8"))
             bridge = manifest["top_layout"]["bridge"]
@@ -71,7 +71,7 @@ class HierarchicalExportTests(unittest.TestCase):
                 tuple(point) for point in selected["custom_positions"].values()
             )), 1)
 
-    def test_hierarchy_can_use_auto_layout_for_every_module(self):
+    def test_hierarchy_can_use_pcl_layout_for_every_module(self):
         design = {"modules": {
             "leaf": {
                 "ports": {"a": port("input", [2]), "y": port("output", [3])},
@@ -85,8 +85,8 @@ class HierarchicalExportTests(unittest.TestCase):
         }}
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
-            export_hierarchy(design, "top", root, "auto-check",
-                             layout_mode="auto")
+            export_hierarchy(design, "top", root, "pcl-check",
+                             layout_mode="pcl")
             manifest = json.loads((root / "hierarchy.json").read_text(encoding="utf-8"))
             self.assertNotEqual(manifest["top_layout"]["layout"], "")
             self.assertNotEqual(manifest["definitions"]["leaf"]["layout"]["layout"], "")
@@ -112,7 +112,7 @@ class HierarchicalExportTests(unittest.TestCase):
             self.assertTrue(manifest["definitions"]["leaf"]["layout"]["layout"]
                             .startswith(("balanced-", "layered-", "regional-", "channels", "structured-")))
 
-    def test_each_hierarchy_artifact_records_auto_layout(self):
+    def test_each_hierarchy_artifact_defaults_to_pcl(self):
         design = {"modules": {
             "leaf": {
                 "ports": {"a": port("input", [2]), "y": port("output", [3])},
@@ -135,9 +135,9 @@ class HierarchicalExportTests(unittest.TestCase):
             self.assertEqual(manifest["definitions"]["leaf"]["file"],
                              "schematics/foundry/verilog2tc/semantic-check/leaf/circuit.data")
             self.assertEqual(root / manifest["definitions"]["leaf"]["file"], result.definitions["leaf"])
-            self.assertTrue(manifest["top_layout"]["layout"].startswith(("topology-", "balanced-", "regional-", "maze", "pcl-")))
+            self.assertTrue(manifest["top_layout"]["layout"].startswith("pcl-"))
             self.assertTrue(manifest["definitions"]["leaf"]["layout"]["layout"]
-                            .startswith(("topology-", "balanced-", "regional-", "maze", "pcl-")))
+                            .startswith("pcl-"))
 
     def test_foundry_top_is_default_and_keeps_child_and_public_pins(self):
         design = {"modules": {

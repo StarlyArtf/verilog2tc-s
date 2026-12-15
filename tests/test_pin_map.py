@@ -116,7 +116,7 @@ class PinMapTests(unittest.TestCase):
     def test_preplanned_rows_all_backends(self):
         pins = {name: dict(direction="input" if name != "y" else "output", bits=1, slot=slot)
                 for name, slot in zip("aby", [[-1, 2], [-1, -1], [1, 1]])}
-        for mode in ("auto", "pcl", "maze", "channels", "topology", "pcl-ex"):
+        for mode in ("pcl", "maze", "channels", "topology", "pcl-ex"):
             with self.subTest(mode=mode):
                 config = ConfigResolver.resolve(mode=mode, cli_overrides={"effort": "fast"}).config
                 debug = {}
@@ -161,7 +161,7 @@ class PinMapTests(unittest.TestCase):
     def test_off_center_interface_stays_put(self):
         pins = {name: dict(direction="output" if name == "y" else "input", bits=1, slot=slot)
                 for name, slot in zip("aby", [[-10, -1], [-10, 1], [-3, 0]])}
-        for layout in ("pcl", "pcl-ex", "channels", "topology", "maze", "auto"):
+        for layout in ("pcl", "pcl-ex", "channels", "topology", "maze"):
             with self.subTest(layout=layout):
                 blob, stats = route_and_emit(self.graph(), layout=layout, fallback="strict",
                                              locked_pins=pins, verbose=False)
@@ -169,7 +169,7 @@ class PinMapTests(unittest.TestCase):
                 self.assertNotIn("pin_expansion", stats["canvas"])
                 self.assertEqual(stats["canvas"]["pin_movement"]["count"], 0)
 
-    def test_auto_keeps_searching_after_expanded_candidate(self):
+    def test_pcl_preserves_tight_interface(self):
         g = TCNetlist("chain")
         a, b = [g.cc_input(1, n) for n in "ab"]
         for _ in range(6):
@@ -177,13 +177,13 @@ class PinMapTests(unittest.TestCase):
         g.cc_output(a, 1, "y")
         pins = {name: dict(direction="output" if name == "y" else "input", bits=1, slot=slot)
                 for name, slot in zip("aby", [[-1, -1], [-1, 1], [1, 0]])}
-        blob, stats = route_and_emit(g, layout="auto", locked_pins=pins, verbose=False)
+        blob, stats = route_and_emit(g, layout="pcl", locked_pins=pins, verbose=False)
         self.assertEqual(pin_map(blob), pins)
         self.assertEqual(stats["canvas"]["pin_movement"]["count"], 0)
 
     def test_partial_keeps_existing_ports_and_places_new_ones(self):
         pins = {"a": dict(direction="input", bits=1, slot=[-5, 1], mode="fixed")}
-        for layout in ("pcl", "pcl-ex", "channels", "topology", "maze", "auto"):
+        for layout in ("pcl", "pcl-ex", "channels", "topology", "maze"):
             with self.subTest(layout=layout):
                 blob, stats = route_and_emit(self.graph(), layout=layout, fallback="strict",
                                              locked_pins=pins, pin_policy="partial", verbose=False)

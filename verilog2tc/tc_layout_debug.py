@@ -504,7 +504,7 @@ def write_debug(
         _json(
             directory / "effective_config.json",
             config_metadata.debug_dict(
-                layout_mode=debug.get("layout_mode", "auto")
+                layout_mode=debug.get("layout_mode", "pcl")
             ),
         )
     if "search" in debug:

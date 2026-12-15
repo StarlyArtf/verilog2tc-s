@@ -37,7 +37,7 @@ class HierarchyPinTests(unittest.TestCase):
         self.leaf = {"a": pin(3, 0, "right"), "y": pin(-3, 0, "left", "output")}
 
     def test_nested_public_slots_and_four_faces(self):
-        for mode in ("pcl", "auto", "topology", "pcl-ex"):
+        for mode in ("pcl", "topology", "pcl-ex"):
             with self.subTest(layout=mode):
                 policy = HierarchyPins(self.top, {"middle": self.middle, "leaf": self.leaf})
                 result = export_hierarchy(design(), "top", self.root/mode, "pkg",
@@ -127,7 +127,7 @@ class HierarchyPinTests(unittest.TestCase):
             n = graph.not1(n)
         graph.cc_output(n, 1, "y")
         result = export_auto_hierarchy(graph, set(), self.root/"share", "pkg", LayoutConfig(effort="fast"),
-                                       top_kind="foundry", layout_mode="pcl")
+                                       top_kind="foundry")
         manifest = json.loads((self.root/"share"/"hierarchy.json").read_text())
         self.assertEqual(len(result.definitions), 1)
         self.assertEqual(len(manifest["instances"]["top"]), 2)

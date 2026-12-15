@@ -137,7 +137,7 @@ def _trial_moves(graph, recognition, base, config, rotations=None):
     radius = config.placement.local_search_radius
     if base.name.startswith("regional-standard"):
         from .tc_config_resolver import ConfigResolver
-        radius = min(radius, ConfigResolver.resolve(mode="auto").config.placement.local_search_radius)
+        radius = min(radius, ConfigResolver.resolve(mode="pcl").config.placement.local_search_radius)
     groups = list(units(recognition))
     occupied = {p: n for n, shape in enumerate(shapes)
                 for p in (*shape.body, *shape.inputs, *shape.outputs)}

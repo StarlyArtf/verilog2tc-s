@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any
 
 
-LAYOUT_MODES = ("auto", "pcl", "topology", "maze", "pcl-ex")
-HIERARCHY_MODES = ("auto", "topology", "pcl", "pcl-ex")
+LAYOUT_MODES = ("pcl", "topology", "maze", "pcl-ex")
+HIERARCHY_MODES = ("pcl", "topology", "pcl-ex")
 
 
 def canonical_layout(mode):
@@ -279,7 +279,7 @@ class LayoutConfig:
     def from_file(cls, path: str) -> "LayoutConfig":
         from .tc_config_resolver import ConfigResolver
 
-        return ConfigResolver.resolve(mode="auto", json_path=path).config
+        return ConfigResolver.resolve(mode="pcl", json_path=path).config
 
     def override(self, *, style: str | None = None, seed: int | None = None) -> "LayoutConfig":
         changes = {}

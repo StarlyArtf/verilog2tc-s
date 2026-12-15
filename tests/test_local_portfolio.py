@@ -150,13 +150,13 @@ class LocalPortfolioTests(unittest.TestCase):
         self.assertTrue(trace["attempts"][0]["accepted"])
         self.assertFalse(trace["attempts"][0]["rolled_back"])
 
-    def test_mixed_auto_compares_two_backbones_and_runs_local_portfolio(self):
+    def test_mixed_pcl_keeps_single_backend_and_runs_local_portfolio(self):
         graph = mixed_graph()
         recognition = recognize(graph)
         plan = search_plan(
-            graph, recognition, LayoutConfig(), "auto", "adaptive",
+            graph, recognition, LayoutConfig(), "pcl", "adaptive",
         )
-        self.assertEqual(plan.compare, 2)
+        self.assertEqual(plan.engines, ("pcl",))
 
         _, stats = route_and_emit(
             graph, config=LayoutConfig(), verbose=False,
@@ -176,19 +176,34 @@ class LocalPortfolioTests(unittest.TestCase):
         )
 
     def test_real_joint_candidate_commits_multiple_algorithms_together(self):
-        _, stats = route_and_emit(
-            full_adder(), config=LayoutConfig(), verbose=False,
-        )
+        # Exercise this topology-specific opportunity without relying on
+        # the default layout selecting a topology backbone.
+        from verilog2tc.tc_topology_layout import layout_topology
+        from verilog2tc.tc_validation import validate_layout
+
+        graph = full_adder()
+        config = LayoutConfig()
+        recognition = recognize(graph)
+        topology = layout_topology(graph, config, recognition=recognition)
+
+        def assess(name, positions, wires, trace, seconds, *, rotations=None):
+            board = dict(components=build_tc_comps(graph, positions, rotations=rotations), wires=wires)
+            geometry = validate_layout(graph, board)
+            width, height = geometry.bounds
+            return Candidate(name, positions, board, {}, trace, (width+1)*(height+1))
+
+        base = assess("topology", topology.positions, topology.wires, {}, 0, rotations=topology.rotations)
+        result, trace = apply_local_portfolio(graph, recognition, config, base, assess)
         accepted = [
-            attempt for attempt in stats["local_portfolio"]["attempts"]
+            attempt for attempt in trace["attempts"]
             if attempt["accepted"]
         ]
         self.assertTrue(accepted)
         self.assertTrue(all(
             len(attempt["contributions"]) >= 2 for attempt in accepted
         ))
-        self.assertLess(stats["area"], 960)
-        self.assertFalse(stats["search"]["whole_circuit_fallback"])
+        self.assertLess(result.score, base.score)
+        self.assertEqual(trace["whole_circuit_fallbacks"], 0)
 
 
 if __name__ == "__main__":

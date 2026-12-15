@@ -24,7 +24,7 @@ def straight(distance):
 
 
 def config(effort):
-    return ConfigResolver.resolve(mode="auto", cli_overrides={"effort": effort}).config
+    return ConfigResolver.resolve(mode="pcl", cli_overrides={"effort": effort}).config
 
 
 class WorkshopTests(unittest.TestCase):
@@ -82,14 +82,13 @@ class WorkshopTests(unittest.TestCase):
         self.assertIn("overflow", search["attempts"][0]["error"])
         self.assertLess(stats["width"], 1024)
 
-    def test_effort_controls_real_search(self):
+    def test_default_uses_pcl_at_every_effort(self):
         results = []
         for level in ("fast", "normal", "thorough"):
             _, stats = route_and_emit(chain(), config=config(level), verbose=False)
             search = stats["search"]
             results.append([a["engine"] for a in search["attempts"] if "rank" in a])
-        self.assertEqual(results[:2], [["maze"], ["topology"]])
-        self.assertEqual(len(results[2]), 3)
+        self.assertEqual(results, [["pcl"]] * 3)
 
     def test_fast_columns_preserve_rigid_regions(self):
         for graph in (register_bank(), ripple(4)):
@@ -102,7 +101,7 @@ class WorkshopTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             path = Path(folder)/"layout.json"
             path.write_text('{"schema_version":2,"effort":"thorough"}')
-            active = ConfigResolver.resolve(mode="auto", json_path=path,
+            active = ConfigResolver.resolve(mode="pcl", json_path=path,
                                             cli_overrides={"effort":"fast"}).config
             self.assertEqual(active.effort, "fast")
             self.assertEqual(active.optimization, config("fast").optimization)

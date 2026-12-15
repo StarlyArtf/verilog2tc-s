@@ -177,7 +177,7 @@ class PhysicalRegionTests(unittest.TestCase):
         g = register_bank()
         a, b = (g.cc_input(8, k) for k in "ab")
         g.cc_output(g.mux(g.cc_input(1, "sel"), g.add(a, b, 8), g.orw(a, b, 8)), 8, "y")
-        cfg = ConfigResolver.resolve(mode="auto", cli_overrides={"effort": "thorough"}).config
+        cfg = ConfigResolver.resolve(mode="pcl", cli_overrides={"effort": "thorough"}).config
         debug = {}
         route_and_emit(g, config=cfg, fallback="local", verbose=False, debug=debug)
         candidates = {c["name"]: c for c in debug["candidates"]}

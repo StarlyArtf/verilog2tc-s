@@ -13,7 +13,7 @@
    - **译码**：默认使用离散比较和选择逻辑。`--field-decode` 将拼接字段与常量的比较拆为各连续字段的独立比较，同一字段共享静态索引器。例如 `io_inst[14:12]` 可以直接驱动 8 个三位比较器。规划器按 FDP 的 `(controls + 1) * cases` 估算合并字段的收益。它会重组被拆散的共享字段，并在直接比较中尝试复用 9～16 位的组合键（如 `{funct3, opcode}`）。当估分相同或组合键预计超过保守的克隆预算时，优先保留独立选择字段。对于至少 8 个常量判等组成的单比特或树，综合器还会按共同字段分组，消去已覆盖全部取值的字段，用排除法表示稠密取值集合。这样可以缩短连续的或归约链，实际 FDP 命中情况仍以仿真器在 LLVM O2 后输出的 `fdp mode=` 日志为准。该选项作用于整个设计，支持 `flat`、`preserve` 和 `auto`。
    - **位计数与移位**：`clz`（前导零计数器）、`ctz`（尾随零计数器）、`asr`（算术右移器）、`lsr`（逻辑右移器）、`lsl`（逻辑左移器）
    - **按位逻辑**：`and_word` / `or_word` / `not_word` / `nand_word` / `nor_word` / `xnor_word` / `xor_word` 及对应 1-bit 门（自动融合 `~(a & b)` → `nand`、`~(a | b)` → `nor`、`~(a ^ b)` → `xnor`）
-3. **架构感知自动布局布线**。平面导出默认启用 `auto`，按结构、规模和搜索档位选择已有算法。混合电路可以在同一网格上组合多种[区域布局和布线策略](docs/regional-layout.md)。按元件、引脚和布线的整体范围居中，超出目标画布（工坊 128×128 大格，架构板 255×255 大格）时尝试其他合法候选。详见[搜索档位与工坊边界](docs/workshop-layout.md)。
+3. **架构感知自动布局布线**。平面和分层导出默认使用 `pcl`。混合电路可以在同一网格上组合多种[区域布局和布线策略](docs/regional-layout.md)。按元件、引脚和布线的整体范围居中，超出目标画布（工坊 128×128 大格，架构板 255×255 大格）时尝试其他合法候选。详见[搜索档位与工坊边界](docs/workshop-layout.md)。
 4. **导出验证**。生成文件前做 DRC（几何合法性）和回读 LVS（元件参数及逐引脚连接）。使用 `--verify` 还可对同一组边界值和随机输入，比较 Icarus Verilog、TC-IR 和回读电路的逐拍行为。
 
 ## 快速使用
@@ -169,20 +169,20 @@ CLI 有两类入口：
 1. **从 RTL 编译**：用 `-l` / `--layout` 选择整套布局布线策略。
 2. **后处理已有电路**：用 `reroute` 保持元件位置和旋转并重布线，或用 `compact` 收紧合法的空通道。
 
-`compact-topology` 从 RTL 开始执行拓扑压缩。原有的 `pipeline` 子命令、`semantic` 和 `constructive` 布局已移除。旧脚本可改用 `-l auto`。若还需要独立重布线或压缩，请使用下方分步命令。旧布局配置需删除 `placement.frontier_limit`、`placement.constructive_beam_width`、`placement.constructive_candidate_limit` 和 `optimization.constructive_expansion_budget`。
+`compact-topology` 从 RTL 开始执行拓扑压缩。原有的 `pipeline` 子命令、`semantic` 和 `constructive` 布局已移除。布局选项 `-l auto` 已移除。旧脚本可省略 `-l` 或改用 `-l pcl`。若还需要独立重布线或压缩，请使用下方分步命令。旧布局配置需删除 `placement.frontier_limit`、`placement.constructive_beam_width`、`placement.constructive_candidate_limit` 和 `optimization.constructive_expansion_budget`。
 
 | 写法 | 实际策略 |
 | --- | --- |
-| 省略 `--layout` | 平面和层次导出都使用 `auto`。 |
+| 省略 `--layout` | 平面和层次导出都使用 `pcl`。 |
 | 显式 `--layout topology` | 固定使用 Stage 4.5 布线反馈。 |
 
-层次导出可以显式使用 `--hierarchy preserve -l auto`。每个模块变体先独立完成布局和局部联合优化，再生成 Foundry 子元件，并由顶层 Architecture 或 Foundry 板实例化。`hierarchy.json` 中每个定义的 `layout.local_portfolio` 会保留该模块的联合候选与局部回退记录。
+层次导出可以显式使用 `--hierarchy preserve -l pcl`。每个模块变体先独立完成布局和局部联合优化，再生成 Foundry 子元件，并由顶层 Architecture 或 Foundry 板实例化。`hierarchy.json` 中每个定义的 `layout.local_portfolio` 会保留该模块的联合候选与局部回退记录。
 
 父模块的 custom 实例会按真实芯片引脚形状参与接口规划。导出器生成顶部带、底部带、最近边分布和左右分栏等候选，根据代理网络位置为每个实例选择独立二维坐标，并把输入输出放在靠近原连接方向的边界。候选完成联合桥接后，按面积、空白、线长和交叉共同评分；接口通道间距由端口数量动态计算，安全时再执行空行/空列压实。上述算法不依赖具体模块名称。
 
 编译器不融合译码器，因此普通 RTL 不会因为成组常量判等切换到专用译码器布局。用 `--layout-debug` 查看 `layout_debug/layout.json` 的 `selected`，可以确认实际采用的布局。
 
-`auto` 的正常档和精细档在选出一个或多个合法骨架后，会运行局部组合协调器。每个局部问题同时接收拓扑模式给出的结构坐标、亲和/引脚放置给出的细化，以及区域平移给出的空间修正；这些结果先合成同一个局部候选，再联合重布受影响网络并评分，最后整组提交或整组回退。单个局部问题失败不会触发整板后端回退。快速档不增加这轮搜索。`stats["local_portfolio"]` 记录问题、贡献算法、受影响网络、联合试布结果和局部回退次数。
+`pcl` 的正常档和精细档在选出一个或多个合法骨架后，会运行局部组合协调器。每个局部问题同时接收拓扑模式给出的结构坐标、亲和/引脚放置给出的细化，以及区域平移给出的空间修正；这些结果先合成同一个局部候选，再联合重布受影响网络并评分，最后整组提交或整组回退。单个局部问题失败不会触发整板后端回退。快速档不增加这轮搜索。`stats["local_portfolio"]` 记录问题、贡献算法、受影响网络、联合试布结果和局部回退次数。
 
 | 布局模式 | 用途 |
 | --- | --- |
@@ -190,9 +190,8 @@ CLI 有两类入口：
 | `pcl` | 生产消费布局（Producer-Consumer Layout，PCL）。先规划输入和中间产物的共享主干线，再按上下游引脚顺序放置元件。适合多端口 RAM 和共享信号密集的扁平电路。 |
 | `pcl-ex` | 实验性面积优先布局。使用 PCL 产物规划和多高度试放，允许内部元件实体重叠、导线穿过元件，保留引脚和电气检查。仅显式启用。[约束与诊断](docs/workshop-layout.md#pcl-ex) |
 | `maze` | 紧凑网格放置，再用直线、L/Z 形和 A* 绕障布线。 |
-| `auto` | 按规模和功能结构调度 topology、maze 和 pcl。快速档跳过额外物理反馈，标准档和精细档按预算启用反馈，精细档还可跨后端比较已回读的合法方案。 |
 
-原 `channels` 的分列布局、共享通道和预留轨道已纳入 PCL。旧命令 `-l channels` 兼容映射到 `-l pcl`。使用 `-l pcl --reserve-tracks` 或 `-l auto --reserve-tracks` 生成可供压缩工具使用的预留轨道。分层导出不支持该参数。选中 PCL 时，`stats["search"]["pcl_strategy"]` 记录实际使用的策略，分别为共享产物主干 `products`、分列布局 `columns` 和预留轨道 `reserved`。诊断文件中的通道占用数据和历史基准名称仍保留。
+原 `channels` 的分列布局、共享通道和预留轨道已纳入 PCL。旧命令 `-l channels` 兼容映射到 `-l pcl`。使用 `-l pcl --reserve-tracks` 生成可供压缩工具使用的预留轨道。分层导出不支持该参数。选中 PCL 时，`stats["search"]["pcl_strategy"]` 记录实际使用的策略，分别为共享产物主干 `products`、分列布局 `columns` 和预留轨道 `reserved`。诊断文件中的通道占用数据和历史基准名称仍保留。
 
 ### 工坊引脚的无遮挡规则
 
@@ -282,7 +281,7 @@ py -m verilog2tc examples/rv32i_hierarchical.v -t rv32i_hierarchical --hierarchy
 
 ### 生产消费布局（Producer-Consumer Layout，PCL）
 
-用 `-l pcl` 显式选择。支持平面和分层导出的工坊元件及架构板。默认 `auto` 的选择策略保持不变。
+默认使用 `pcl`，支持平面和分层导出的工坊元件及架构板。
 
 PCL 先把 RAM 本体和端口视为一个整体，把每个信号的生产者、消费者引脚和时序反馈关系记录下来。每个产物都会比较 Direct、Local Trunk、Global Trunk、Hierarchical Tree 和 Feedback Loop 五种传输结构及预计布线成本，不再只按扇出数量决定主干。V0 拓扑虚拟布线在元件布置前规划结构；候选会生成规范化虚拟正交线段，同一产物对的重复交点使用平方根边际惩罚，并通过只接受严格降低全局预测成本的离散坐标下降减少逐产物局部最优冲突。初步布置后，V1 物理虚拟布线使用真实引脚、主干坐标和元件本体做受限顺序优化，再进入 Detailed Routing。布局从消费者的引脚顺序反推上游位置，再向下游调整分支线。互不接触的信号区间可共用轨道。带 RAM 的电路保持端口朝上、数据流向右。没有 RAM 且允许旋转时，标准档还尝试横向主干线。
 
@@ -315,8 +314,8 @@ py -m verilog2tc examples/rv32i.v -t rv32i -l pcl --target architecture --hierar
 在相同目标和验证周期下比较两种布局：
 
 ```powershell
-foreach ($mode in @('pcl', 'auto')) {
-    py -3.14 -m verilog2tc examples/multiport_ram.v -t multiport_ram -l $mode --target architecture --verify -n 500 --debug -o "out/pcl-compare/$mode"
+foreach ($mode in @('pcl', 'topology')) {
+    py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -l $mode --target architecture --verify -n 500 --debug -o "out/pcl-compare/$mode"
 }
 ```
 
@@ -329,8 +328,8 @@ foreach ($mode in @('pcl', 'auto')) {
 在项目根目录运行。已安装包时，可将 `py -3.14 -m verilog2tc` 换成 `verilog2tc`。`-t` 可省略并自动识别顶层；`-o` 可以指定 `.data` 文件或输出目录。
 
 ```powershell
-# 普通编译：使用 auto并验证 200 周期
-py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -o out/bitops/circuit.data -l auto --verify --debug
+# 普通编译：使用默认 PCL 并验证 200 周期
+py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -o out/bitops/circuit.data --verify --debug
 
 # 为独立后处理生成带预留轨道的 PCL 版图和 layout_debug 元数据
 py -3.14 -m verilog2tc tests/test_alu.v -t full_alu -o out/alu-base -l pcl --reserve-tracks --debug
@@ -366,7 +365,7 @@ py -3.14 -m verilog2tc compact out/alu-routed/circuit.data out/alu-compact -r te
 
 ### 拓扑布局
 
-未指定 `--pins` 时，`--layout topology` 默认启用 Stage 4.5 布线反馈，合法标准拓扑布局仍作为质量基线参与保护。反馈也会作用于 topology 失败后合法回退到的分列布局板。normal/thorough 对超出扁平拓扑阈值的大电路执行有界局部反馈，fast 会跳过这组额外搜索。指定 `--pins` 时，auto 和 topology 会跳过可能移动端口的整板反馈。`--debug` 会生成 `congestion_heatmap.json` 和 `congestion_heatmap.svg`。
+未指定 `--pins` 时，`--layout topology` 默认启用 Stage 4.5 布线反馈，合法标准拓扑布局仍作为质量基线参与保护。反馈也会作用于 topology 失败后合法回退到的分列布局板。normal/thorough 对超出扁平拓扑阈值的大电路执行有界局部反馈，fast 会跳过这组额外搜索。指定 `--pins` 时，topology 会跳过可能移动端口的整板反馈。`--debug` 会生成 `congestion_heatmap.json` 和 `congestion_heatmap.svg`。
 
 ```powershell
 py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -o out/bitops-feedback -l topology --verify --debug
@@ -541,12 +540,12 @@ py -3.14 -m verilog2tc design.v -t top --target architecture --hierarchy auto -l
 
 Architecture 使用单比特按钮、多比特常量和输出探针。平面导出按真实器件引脚位置对齐已有接线。多比特输入常量初始为 0，测试时需要手动设置。隐式全局时钟仍由游戏驱动。`--verify` 从 v16 回读接线，将输入测试器件作为可施加激励的逻辑端口，与 RTL 比较。该检查不模拟手动操作。
 
-平面导出接受文件名或目录，默认使用 auto。两种层次包都要求指定新目录，支持 `auto`（默认）、`topology`、`pcl` 和 `pcl-ex`。`pcl-ex` 的穿体规则适用于模块内的原生器件，并保留子元件外形、工坊外部端口和引脚的接线间距。子模块以工坊元件符号布局，相同定义复用元件 ID。包内的 `hierarchy.json` 记录顶层和各子元件文件路径、实例、引脚、布局与实际画布。
+平面导出接受文件名或目录，默认使用 `pcl`。两种层次包都要求指定新目录，支持 `pcl`（默认）、`topology` 和 `pcl-ex`。`pcl-ex` 的穿体规则适用于模块内的原生器件，并保留子元件外形、工坊外部端口和引脚的接线间距。子模块以工坊元件符号布局，相同定义复用元件 ID。包内的 `hierarchy.json` 记录顶层和各子元件文件路径、实例、引脚、布局与实际画布。
 
 `--hierarchy auto` 先展平 RTL，再按数据依赖和跨区引脚数，从已技术映射的 TC 网表选取组合逻辑块。单个 Verilog 模块中的逻辑也可以折叠。寄存器、时钟和原生 RAM 保留在顶层，具有相同器件和接线的区块可以复用同一个子元件定义。没有合适区块时，包内只有顶层。折叠减少的是顶层的原生器件数量，各子元件和顶层仍各自接受画布和布线检查。
 
 产品阶段 5 进一步把综合后保留的 `instance_paths` 转为递归模块作用域。normal/thorough
-的 `auto` 会加入 `hierarchical-regions` 候选，并把模块作为整体参与
+的 PCL 分列布局会加入 `hierarchical-regions` 候选，并把模块作为整体参与
 Macro 反馈；fast 档跳过。`--debug` 写出 `hierarchy_scopes.json`。该候选仍需通过
 结构、DRC、LVS、回读和画布检查，不会绕过质量比较。详见
 [递归 Macro 与层次化布局](docs/roadmap-phase5-hierarchical-macros.md)。

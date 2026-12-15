@@ -33,7 +33,7 @@ def compile_verilog_to_tc(
     verify: bool = False,
     cycles: int = 200,
     verbose: bool = True,
-    layout: str = "auto",
+    layout: str = "pcl",
     layout_config: LayoutConfig | None = None,
     layout_debug: bool = False,
     routing_debug: bool = False,
@@ -231,8 +231,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
     ap.add_argument("-O", "--opt-level", type=parse_level, choices=(0, 1, 2, 3, "s", "fast"), default=2,
                     help="TC optimization: 0 baseline, 1 local simplification, 2 global (default), 3 balanced search, s size, fast estimated simulation work")
-    ap.add_argument("-l", "--layout", type=canonical_layout, choices=LAYOUT_MODES, default="auto",
-                    help="Placement and routing strategy (default: auto). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Experimental pcl-ex adds area-first pass-through packing with external I/O rails.")
+    ap.add_argument("-l", "--layout", type=canonical_layout, choices=LAYOUT_MODES, default="pcl",
+                    help="Placement and routing strategy (default: pcl). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Experimental pcl-ex adds area-first pass-through packing with external I/O rails.")
     ap.add_argument("--fallback", choices=("strict", "local", "adaptive"),
                     help="Flat export recovery: same backend only, local repair, or backend switch")
     ap.add_argument("-s", "--layout-style", choices=("readable", "compact", "hierarchical"),
@@ -295,9 +295,9 @@ def main(argv: list[str] | None = None) -> int:
         config = resolved.config
         if args.cycles < 1:
             raise ValueError("--cycles must be positive")
-        topology_feedback = args.layout in {"auto", "topology"} and not package_hierarchy
-        if args.reserve_tracks and (package_hierarchy or args.layout not in ("pcl", "auto")):
-            raise ValueError("--reserve-tracks requires -l pcl or auto with --hierarchy flat")
+        topology_feedback = args.layout == "topology" and not package_hierarchy
+        if args.reserve_tracks and (package_hierarchy or args.layout != "pcl"):
+            raise ValueError("--reserve-tracks requires -l pcl with --hierarchy flat")
         if args.module_pins and not package_hierarchy:
             raise ValueError("--module-pins requires --hierarchy preserve or auto")
         if package_hierarchy:
