@@ -264,11 +264,25 @@ py -m verilog2tc examples/multiport_ram.v -l pcl --pins examples/multiport_ram.p
 
 每个端口按名称匹配，例如 `"qa": {"direction": "output", "bits": 32, "slot": [5, -1]}`。坐标是相对外壳原点的格位，向右为正 X，向下为正 Y。一个格位对应工坊内 8×8 小格。隐式全局时钟不写入。改端口名、删除端口或改位宽时需要同步修改文件。新增端口可使用 `--pin-policy partial`。重复格位、接口不符、无法布通时停止导出，保留原电路。`--export-pins` 只新建 JSON。
 
-目前支持扁平工坊导出。使用引脚定义时跳过可能移动端口的末轮拓扑反馈。若所选布局的引脚位置不同，工具会在指定格位内选锚点并重新寻路，必要时平移内部逻辑，面积和线长可能增加。该文件只约束外壳引脚，不保存外观绘制或内部布局。
+分层导出也支持引脚定义，详见下节。使用引脚定义时跳过可能移动端口的末轮拓扑反馈。若所选布局的引脚位置不同，工具会在指定格位内选锚点并重新寻路，必要时平移内部逻辑，面积和线长可能增加。该文件只约束外壳引脚，不保存外观绘制或内部布局。
+
+### 分层引脚
+
+`--hierarchy preserve` 和 `--hierarchy auto` 都可以保存整套接口。下面先导出 RV32I，再用同一套格位重新生成顶层和三个子元件。
+
+```powershell
+py -m verilog2tc examples/rv32i_hierarchical.v -t rv32i_hierarchical --hierarchy preserve -l pcl --effort fast -o out/cpu-v1 --export-pins out/cpu-v1/pins.json
+py -m verilog2tc examples/rv32i_hierarchical.v -t rv32i_hierarchical --hierarchy preserve -l pcl --effort fast -o out/cpu-v2 --pins out/cpu-v1/pins.json --pin-mode fixed
+```
+
+- 分层 JSON 的 `top` 是顶层引脚表，`modules` 按 `hierarchy.json` 中的子元件定义名保存引脚表。同一定义的所有实例共用一份接口。架构板没有工坊顶层引脚，仅支持 `modules`。
+- 只约束顶层时，`--pins` 可直接读取原有单元件 JSON 或 `circuit.data`。只约束某个子元件时，用 `--module-pins rv32i_alu=old/alu/circuit.data`，也可指定单元件 JSON。可重复使用该选项，定义名不能重复。
+- 未指定的模块继续自动布局。已指定的模块默认要求端口齐全，`--pin-policy partial` 允许自动补齐新端口。`--pin-mode fixed` 锁定所有已提供的格位。省略时沿用文件中的模式，自动规划的引脚仍可移动。
+- 自动折叠时，未指定接口的子元件按父级布局中各连接点相对中心的方向选择出线边，共享定义按实例投票。若推断的布局不可行，会尝试默认布局。可在 `hierarchy.json` 的布局记录中查看 `pin_source` 和回退原因 `pin_fallback`。显式约束无解时停止导出。
 
 ### 生产消费布局（Producer-Consumer Layout，PCL）
 
-用 `-l pcl` 显式选择。支持扁平工坊元件和架构板，保留层次的导出暂不支持。默认 `auto` 的选择策略保持不变。
+用 `-l pcl` 显式选择。支持平面和分层导出的工坊元件及架构板。默认 `auto` 的选择策略保持不变。
 
 PCL 先把 RAM 本体和端口视为一个整体，把每个信号的生产者、消费者引脚和时序反馈关系记录下来。每个产物都会比较 Direct、Local Trunk、Global Trunk、Hierarchical Tree 和 Feedback Loop 五种传输结构及预计布线成本，不再只按扇出数量决定主干。V0 拓扑虚拟布线在元件布置前规划结构；候选会生成规范化虚拟正交线段，同一产物对的重复交点使用平方根边际惩罚，并通过只接受严格降低全局预测成本的离散坐标下降减少逐产物局部最优冲突。初步布置后，V1 物理虚拟布线使用真实引脚、主干坐标和元件本体做受限顺序优化，再进入 Detailed Routing。布局从消费者的引脚顺序反推上游位置，再向下游调整分支线。互不接触的信号区间可共用轨道。带 RAM 的电路保持端口朝上、数据流向右。没有 RAM 且允许旋转时，标准档还尝试横向主干线。
 

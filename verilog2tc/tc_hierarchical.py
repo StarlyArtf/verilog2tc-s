@@ -8,7 +8,10 @@ import re
 
 from .tc_auto_hierarchy import partition_netlist
 from .tc_binary import parse_circuit_bytes
-from .tc_hierarchical_layout import Chip, Instance, Port, external_offset, render_module
+from .tc_hierarchical_layout import (
+    Chip, Instance, Port, _shape, _component_points, external_offset, prepare_module, render_module,
+)
+from .tc_hierarchy_pins import HierarchyPins, exported_pins, parent_sides
 from .tc_ir import TCNetlist
 from .tc_layout_config import HIERARCHY_MODES, LayoutConfig
 from .tech_map import YosysToTCMapper
@@ -33,6 +36,7 @@ class Export:
     graph: TCNetlist
     clocks: set[str]
     top_kind: str
+    pin_maps: dict
 
     @property
     def architecture(self) -> Path | None:
@@ -93,15 +97,13 @@ def _module_ir(key, data, children, opt_level=2, field_decode=False):
     return graph, mapper.clock_port_names, instances
 
 
-def _public_ports(blob, graph, children) -> tuple[Port, ...]:
-    actual = parse_circuit_bytes(blob, legacy_fallback=False)
+def _public_ports(specs, graph, children) -> tuple[Port, ...]:
     proxies = {label for _, instance in children for label in instance.proxies.values()}
     expected = {n["label"]: ("input" if n["kind"] == "cc_input" else "output", n["bits"]) for n in graph.nodes
                 if n["kind"] in ("cc_input","cc_output") and n["label"] not in proxies}
     ports = tuple(
-        Port(c["user_label"], "input" if c["kind"]=="cc_input" else "output", c["word_size"],
-             external_offset(c["pos"]))
-        for c in actual["components"] if c["kind"] in ("cc_input","cc_output")
+        Port(name, spec["direction"], spec["bits"], tuple(spec["slot"]))
+        for name, spec in specs.items()
     )
     if ({p.name:(p.direction,p.width) for p in ports} != expected
             or len({p.offset for p in ports}) != len(ports)):
@@ -182,19 +184,34 @@ def expand_hierarchy(root: Module) -> TCNetlist:
     return graph
 
 
-def _render_definition(logical, children, name, config, layout_mode, *, architecture=False):
+def _render_definition(logical, children, name, config, layout_mode, *, architecture=False,
+                       pins=None, prepared=None):
     key = logical.name
     custom_id = 0 if architecture else _identity(name, key)
     try:
         blob, layout = render_module(
             logical, [instance for _, instance in children], custom_id,
             f"{name} / {key}", config, architecture=architecture, layout_mode=layout_mode,
+            pins=pins, prepared=prepared,
         )
     except (AssertionError, RuntimeError, ValueError) as error:
         raise type(error)(f"{key}: {error}") from error
-    ports = () if architecture else _public_ports(blob, logical, children)
+    ports = ()
     layout["optimizer"] = logical.optimizer_report
-    return Chip(custom_id, ports), blob, layout
+    body = None
+    if not architecture:
+        board = parse_circuit_bytes(blob, legacy_fallback=False)
+        layout["pins"] = exported_pins(board, pins)
+        ports = _public_ports(layout["pins"], logical, children)
+        if pins:
+            # Arbitrary faces cannot be represented by a rectangle between
+            # input and output columns. Project the actual child geometry.
+            chips = {inst.chip.id: inst.chip for _, inst in children}
+            physical = board["components"]
+            body = frozenset(external_offset(point) for part in physical
+                             if part["kind"] not in ("cc_input", "cc_output")
+                             for point in _component_points(_shape(part, chips))) - {p.offset for p in ports}
+    return Chip(custom_id, ports, body), blob, layout
 
 
 def _validate_package(name, top_kind, layout_mode):
@@ -210,10 +227,11 @@ def _validate_package(name, top_kind, layout_mode):
 def export_hierarchy(design: dict, top: str, output: Path, name: str,
                      config: LayoutConfig | None = None, *, top_kind: str = "foundry",
                      layout_mode: str = "auto", opt_level: int | str = 2,
-                     field_decode: bool = False) -> Export:
+                     field_decode: bool = False, pins: HierarchyPins | None = None) -> Export:
     """Export one definition per elaborated variant and a board or placeable root."""
     _validate_package(name, top_kind, layout_mode)
     config = config or LayoutConfig()
+    pins = pins or HierarchyPins()
     modules = design["modules"]
     built = {}
     active = set()
@@ -235,6 +253,7 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
         architecture = key == top and top_kind == "architecture"
         chip, blob, layout = _render_definition(
             logical, instances, name, config, layout_mode, architecture=architecture,
+            pins=pins.resolve(logical, instances, root=key == top, architecture=architecture),
         )
         built[key] = Module(key, _display_name(key, data), logical, clocks,
                             chip, instances, blob, layout)
@@ -242,39 +261,66 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
         return built[key]
 
     root = build(top)
+    pins.check_keys(built, top)
     return _write_package(root, built, output, name, top_kind, "preserve")
 
 
-def export_auto_hierarchy(graph, clocks, output, name, config, *, top_kind, layout_mode, verbose=False):
+def export_auto_hierarchy(graph, clocks, output, name, config, *, top_kind, layout_mode,
+                          verbose=False, pins: HierarchyPins | None = None):
     """Package physical combinational partitions of a mapped, flat graph."""
     _validate_package(name, top_kind, layout_mode)
     root_graph, partitions = partition_netlist(graph)
     if verbose:
         print(f"Automatic hierarchy: {len(partitions)} instances from {len(graph.nodes)} TC nodes", flush=True)
-    built = {}
-    instances = []
-    definitions = {}
-
+    pins = pins or HierarchyPins()
+    architecture = top_kind == "architecture"
+    prepared = None
+    if partitions:
+        prepared = prepare_module(root_graph, 0 if architecture else _identity(name, root_graph.name),
+                                  f"{name} / {root_graph.name}", config, top_kind, layout_mode)
+    groups = {}
     for part in partitions:
         signature = tuple(
             (n["kind"], n["bits"], n["out_bits"], tuple(n["inputs"]), tuple(n["settings"]),
              n["custom_string"]) for n in part.graph.nodes
         )
-        if signature not in definitions:
-            if verbose:
-                print(f"  Routing {part.graph.name} ({len(part.graph.nodes)} nodes including pins)", flush=True)
+        groups.setdefault(signature, []).append(part)
+
+    built = {}
+    owners = {}
+    for group in groups.values():
+        part = group[0]
+        key = part.graph.name
+        if verbose:
+            print(f"  Routing {key} ({len(part.graph.nodes)} nodes including pins)", flush=True)
+        requested = pins.resolve(part.graph, [], root=False)
+        inferred = requested is None
+        if inferred:
+            requested = parent_sides(prepared, group)
+        try:
+            chip, blob, layout = _render_definition(part.graph, [], name, config, layout_mode, pins=requested)
+        except (ValueError, AssertionError, RuntimeError) as error:
+            if not inferred:
+                raise
             chip, blob, layout = _render_definition(part.graph, [], name, config, layout_mode)
-            key = part.graph.name
-            child = Module(key, key, part.graph, set(), chip, [], blob, layout)
-            definitions[signature] = built[key] = child
-        child = definitions[signature]
+            layout["pin_fallback"] = str(error)
+        layout["pin_source"] = ("default" if "pin_fallback" in layout else
+                                "parent" if inferred else "explicit")
+        child = Module(key, key, part.graph, set(), chip, [], blob, layout)
+        built[key] = child
+        for member in group:
+            owners[member.graph.name] = child
+    pins.check_keys(built, graph.name)
+    instances = []
+    for part in partitions:
+        child = owners[part.graph.name]
         instances.append((child, Instance(part.graph.name, child.chip, part.proxies,
                                           _identity(graph.name, part.graph.name))))
-
     if verbose:
         print(f"  Routing {graph.name} with {len(instances)} custom instances", flush=True)
     chip, blob, layout = _render_definition(
-        root_graph, instances, name, config, layout_mode, architecture=top_kind == "architecture",
+        root_graph, instances, name, config, layout_mode, architecture=architecture,
+        pins=pins.resolve(root_graph, instances, root=True, architecture=architecture), prepared=prepared,
     )
     root = Module(graph.name, name, root_graph, clocks, chip, instances, blob, layout)
     built[graph.name] = root
@@ -330,4 +376,7 @@ def _write_package(root, built, output, name, top_kind, hierarchy):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as file:
             file.write(blob)
-    return Export(top_path, definitions, verified, root.clocks, top_kind)
+    pin_maps = {"modules": {key: built[key].layout["pins"] for key in definitions}}
+    if top_kind == "foundry":
+        pin_maps["top"] = root.layout["pins"]
+    return Export(top_path, definitions, verified, root.clocks, top_kind, pin_maps)

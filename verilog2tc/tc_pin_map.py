@@ -14,7 +14,10 @@ from .tc_pin_planner import DIRECTIONS, PinPlan, _shifted
 
 
 def pin_map(blob):
-    board = parse_circuit_bytes(blob, legacy_fallback=False)
+    return board_pins(parse_circuit_bytes(blob, legacy_fallback=False))
+
+
+def board_pins(board):
     if not board["custom_id"]:
         raise ValueError("Expected a Foundry custom component")
     pins = {}
@@ -56,7 +59,7 @@ def check_pin_access(parts, shapes=None):
     return _open_sides(slots, occupied)
 
 
-def validate_pins(pins, graph=None, *, policy="strict", mode=None):
+def validate_pins(pins, graph=None, *, policy="strict", mode=None, exclude=()):
     if policy not in ("strict", "partial"):
         raise ValueError("Pin policy must be strict or partial")
     if not isinstance(pins, dict):
@@ -99,7 +102,7 @@ def validate_pins(pins, graph=None, *, policy="strict", mode=None):
                 raise ValueError(f"{name}: blocked {side} side within rigid group")
     if graph is not None:
         expected = {n["label"]: (DIRECTIONS[n["kind"]], n["bits"])
-                    for n in graph.nodes if n["kind"] in DIRECTIONS}
+                    for n in graph.nodes if n["kind"] in DIRECTIONS and n["label"] not in exclude}
         if pins.keys() - expected.keys() or (policy == "strict" and pins.keys() != expected.keys()):
             raise ValueError(f"Pin map mismatch: missing {sorted(expected.keys()-pins.keys())}, "
                              f"unknown {sorted(pins.keys()-expected.keys())}")
@@ -110,11 +113,14 @@ def validate_pins(pins, graph=None, *, policy="strict", mode=None):
     return pins
 
 
-def load_pins(path, graph, *, mode=None, policy="strict"):
+def read_pins(path):
     path = Path(path)
-    pins = (pin_map(path.read_bytes()) if path.suffix.lower() == ".data" else
+    return (pin_map(path.read_bytes()) if path.suffix.lower() == ".data" else
             json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique))
-    return validate_pins(pins, graph, policy=policy, mode=mode)
+
+
+def load_pins(path, graph, *, mode=None, policy="strict"):
+    return validate_pins(read_pins(path), graph, policy=policy, mode=mode)
 
 
 def verify_slots(blob, requested, canvas):

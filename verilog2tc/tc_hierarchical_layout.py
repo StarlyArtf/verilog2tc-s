@@ -33,6 +33,7 @@ class Port:
 class Chip:
     id: int
     ports: tuple[Port, ...]
+    body: frozenset[Point] | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,9 @@ def _shape(component: dict, chips: dict[int, Chip]) -> Footprint:
         ports = chips[component["custom_id"]].ports
         ins = tuple((x + p.offset[0], y + p.offset[1]) for p in ports if p.direction == "input")
         outs = tuple((x + p.offset[0], y + p.offset[1]) for p in ports if p.direction == "output")
+        if chips[component["custom_id"]].body is not None:
+            body = frozenset((x+dx, y+dy) for dx, dy in chips[component["custom_id"]].body)
+            return Footprint(body, ins, outs[0] if outs else None, outs[1:])
         ys = [v-y for _, v in (*ins, *outs)]
         inner_left = max((u-x+1 for u, _ in ins), default=-7)
         inner_right = min((u-x-1 for u, _ in outs), default=7)
@@ -162,8 +166,9 @@ def _interface_plans(
 
     def macro_position(instance, side, occupied):
         shape = shapes[instance.name]
-        x0, x1 = min(point[0] for point in shape.body), max(point[0] for point in shape.body)
-        y0, y1 = min(point[1] for point in shape.body), max(point[1] for point in shape.body)
+        cells = shape.body or _component_points(shape) or ((0, 0),)
+        x0, x1 = min(point[0] for point in cells), max(point[0] for point in cells)
+        y0, y1 = min(point[1] for point in cells), max(point[1] for point in cells)
         dx, dy = desired[instance.name]
         if side == "hole":
             dx, dy = desired[instance.name]
@@ -532,6 +537,7 @@ def _check_hierarchy_lvs(graph, components, shapes, geometry, physical_nodes, in
 def _build_bridge_plan(
     plan, graph, instances, chips, original, flat_wires, by_label, inputs, outputs,
     architecture, custom_id, description, canvas_target, *, pass_through=False,
+    pins=None, preserve=False,
 ):
     """Materialize and fully route one interface-plan candidate."""
     components = []
@@ -594,6 +600,22 @@ def _build_bridge_plan(
         if node not in attachments and component["kind"] != DECODER_PIN:
             physical_nodes[node] = len(components)
             components.append({**component, "pos": lift_point(component["pos"])})
+    frame = None
+    if pins:
+        from .tc_pin_planner import PinPlan
+        # The physical parent contains chips, not the temporary proxy terminals.
+        # Derive the final envelope after the native deck has been lifted.
+        public = set(external)
+        indices = {physical_nodes[node] for node in public}
+        points = [point for idx, c in enumerate(components) if idx not in indices
+                  for point in _component_points(_shape(c, chips))]
+        planner = PinPlan(graph, pins, preserve=preserve, public_ids=public)
+        planner.place_around(external, points)
+        frame = planner.frame(external)
+        for node, point in external.items():
+            c = components[physical_nodes[node]]
+            c["pos"] = point
+            attachments[node] = _old_pin(c, _shape(c, chips))
     shapes = [_shape(component, chips) for component in components]
     blocked = {
         point for shape in _routing_shapes(components, shapes, pass_through)
@@ -691,7 +713,8 @@ def _build_bridge_plan(
     raw_wires = [
         {**wire, "points": list(wire["points"])} for wire in wires
     ]
-    _compact_empty_strips(components, wires, chips)
+    if not frame:
+        _compact_empty_strips(components, wires, chips)
     for wire in wires:
         points = [
             tuple(point) for index, point in enumerate(wire["points"])
@@ -700,8 +723,10 @@ def _build_bridge_plan(
         wire.update(points=points, start=points[0], end=points[-1])
     components, wires, report = center(
         components, wires, shapes=[_shape(component, chips) for component in components],
-        target=canvas_target,
+        target=canvas_target, offset=frame.offset if frame else None,
     )
+    if frame:
+        frame.record(report)
     shapes = [_shape(component, chips) for component in components]
     header = build_custom_component_header(
         custom_id, description, sorted({instance.chip.id for instance in instances}),
@@ -734,7 +759,10 @@ def _build_bridge_plan(
         )
         if canvas_target == "foundry":
             from .tc_pin_map import check_pin_access
-            check_pin_access(actual["components"], actual_shapes)
+            report["pin_access"] = check_pin_access(actual["components"], actual_shapes)
+            if pins:
+                from .tc_pin_map import verify_slots
+                verify_slots(blob, pins, report)
         if _has_combinational_cycle(
             actual["components"], actual_shapes, actual["wires"],
         ):
@@ -745,10 +773,12 @@ def _build_bridge_plan(
         )
         return geometry
 
-    compacted = True
+    compacted = frame is None
     try:
         geometry = verify_bridge(actual, actual_shapes)
     except (AssertionError, ValueError) as error:
+        if frame:
+            return None, {"name": plan.name, "code": "PIN_BRIDGE_FAILED", "error": str(error)}
         compacted = False
         components, wires = raw_components, raw_wires
         for wire in wires:
@@ -810,25 +840,37 @@ def _build_bridge_plan(
         "wire_crossings": geometry.crossings,
         "dead_space": dead,
         "custom_positions": dict(plan.custom_positions),
-        "external_positions": dict(plan.external_positions),
+        "external_positions": external,
     }
+
+
+def prepare_module(graph, custom_id, description, config, target, layout_mode, pins=None):
+    """Route the proxy netlist once, sharing its geometry with child-side selection."""
+    debug = {}
+    if any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes):
+        layout_mode = "pcl"
+    blob, stats = route_and_emit(
+        graph, custom_id=custom_id, description=description, verbose=False, layout=layout_mode,
+        config=config, debug=debug, target=target, locked_pins=pins or None, pin_policy="partial",
+    )
+    return blob, stats, debug
 
 
 @budget_entry
 def render_module(
     graph, instances: list[Instance], custom_id: int, description: str, config: LayoutConfig,
-    *, architecture: bool = False, layout_mode: str = "auto",
+    *, architecture: bool = False, layout_mode: str = "auto", pins=None, prepared=None,
 ) -> tuple[bytes, dict]:
     """Lay out gates, then connect their boundary terminals to real chip pins."""
-    layout_debug = {}
+    if architecture and pins:
+        raise ValueError("Architecture tops have no Foundry shell pins")
     if any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes):
         layout_mode = "pcl"
     pass_through = layout_mode == "pcl-ex"
     canvas_target = "architecture" if architecture else "foundry"
-    blob, layout_stats = route_and_emit(
-        graph, custom_id=custom_id, description=description, verbose=False, layout=layout_mode,
-        config=config, debug=layout_debug, target=canvas_target,
-    )
+    blob, layout_stats, layout_debug = prepared or prepare_module(
+        graph, custom_id, description, config, canvas_target, layout_mode,
+        pins if not instances else None)
     original = layout_debug.get("interface_board", layout_debug["logical_board"])["components"]
     flat_wires = layout_debug["board"]["wires"]
     metrics = layout_stats["layout_metrics"]
@@ -872,19 +914,34 @@ def render_module(
     candidates = []
     rejected = []
     routed_names = set()
-    for index, plan in enumerate(routed_plans):
-        if index >= bridge_limit and (candidates or not pass_through):
+    from .tc_pin_planner import movement_key
+    elastic = any(s.get("mode", "horizontal") not in ("fixed", "auto") for s in (pins or {}).values())
+    for preserve in ((True, False) if elastic else (False,)):
+        for index, plan in enumerate(routed_plans):
+            if index >= bridge_limit and (candidates or (not pins and not pass_through)):
+                break
+            routed_names.add(plan.name)
+            checkpoint()
+            try:
+                candidate_blob, candidate = _build_bridge_plan(
+                    plan, graph, instances, chips, original, flat_wires, by_label, inputs, outputs,
+                    architecture, custom_id, description, canvas_target, pass_through=pass_through,
+                    pins=pins, preserve=preserve,
+                )
+            except (ValueError, AssertionError, RuntimeError) as error:
+                if not pins:
+                    raise
+                rejected.append(dict(name=plan.name, code="PIN_PLACEMENT", error=str(error)))
+                continue
+            if candidate_blob is None:
+                rejected.append(candidate)
+            else:
+                score = (*movement_key(candidate["canvas"]), candidate["score"])
+                candidates.append((score, plan.name, candidate_blob, candidate))
+        if candidates:
             break
-        routed_names.add(plan.name)
-        checkpoint()
-        candidate_blob, candidate = _build_bridge_plan(
-            plan, graph, instances, chips, original, flat_wires, by_label, inputs, outputs,
-            architecture, custom_id, description, canvas_target, pass_through=pass_through,
-        )
-        if candidate_blob is None:
-            rejected.append(candidate)
-        else:
-            candidates.append((candidate["score"], plan.name, candidate_blob, candidate))
+    if pins and not candidates:
+        raise ValueError(f"No legal hierarchical pin placement: {rejected}")
     if candidates:
         candidates.sort(key=lambda item: (item[0], item[1]))
         _, selected, blob, bridge = candidates[0]
@@ -1138,8 +1195,7 @@ def render_module(
     check_canvas(decoded_components, actual["wires"], shapes=shapes, target=canvas_target)
     if not architecture:
         from .tc_pin_map import check_pin_access
-        check_pin_access(decoded_components, shapes)
-    if not architecture:
+        report["pin_access"] = check_pin_access(decoded_components, shapes)
         check_port_boundaries(decoded_components, shapes)
     pads = _check_hierarchy_lvs(
         graph, decoded_components, shapes, geometry, native_nodes | external_index,

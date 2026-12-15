@@ -1897,16 +1897,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                      else cleanup_wires(chosen.circuit["wires"], pin_points))
             if interface:
                 frame = chosen.trace["pin_frame"]
-                dl, dr = frame.left, frame.right
                 tc_comps, wires, workshop = center(tc_comps, wires, offset=frame.offset)
-                workshop["pin_movement"] = frame.movement
-                if frame.deltas is not None:
-                    workshop["pin_deltas"] = frame.deltas
-                if frame.auto_pins:
-                    workshop["auto_pins"] = frame.auto_pins
-                workshop["pin_planning"] = "before_routing"
-                if dl or dr:
-                    workshop["pin_expansion"] = {"left": dl, "right": dr}
+                frame.record(workshop)
             else:
                 tc_comps, wires, workshop = center_candidate(tc_comps, wires)
             blob = serialize_circuit_v16(hdr, tc_comps, wires)

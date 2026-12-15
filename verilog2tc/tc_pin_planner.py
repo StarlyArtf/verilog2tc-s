@@ -35,6 +35,15 @@ class PinPlacement(NamedTuple):
     movement: dict
     deltas: dict | None = None
 
+    def record(self, canvas):
+        canvas.update(pin_movement=self.movement, pin_planning="before_routing")
+        if self.deltas is not None:
+            canvas["pin_deltas"] = self.deltas
+        if self.auto_pins:
+            canvas["auto_pins"] = self.auto_pins
+        if self.left or self.right:
+            canvas["pin_expansion"] = {"left": self.left, "right": self.right}
+
 
 def _new_ports(ports, supplied):
     """Allocate stable rows before backend placement, leaving X to the core envelope."""
@@ -60,9 +69,10 @@ class PinPlan:
     Backends use local coordinates. A frame records the rigid translation
     into the Foundry canvas. Export may translate the whole board only.
     """
-    def __init__(self, graph, pins, *, preserve=False):
+    def __init__(self, graph, pins, *, preserve=False, public_ids=None):
         self.graph = graph
-        ports = [n for n in graph.nodes if n["kind"] in DIRECTIONS]
+        ports = [n for n in graph.nodes if n["kind"] in DIRECTIONS
+                 and (public_ids is None or n["id"] in public_ids)]
         self.supplied = {n["id"]: dict(pins[n["label"]]) for n in ports if n["label"] in pins}
         self.extended = extended(pins)
         self.preserve = preserve
@@ -83,7 +93,11 @@ class PinPlan:
         self.specs = {**self.supplied, **self.new}
         self.counts = {side: sum(_group(s) == side for s in self.supplied.values())
                        for side in ("input", "output")}
-        self.rows = {i: spec["slot"][1]*IO_CELL_SIZE for i, spec in self.specs.items()}
+        # These are backend row hints, not the final shell coordinates.
+        # Pulling the core toward a top/bottom edge grows it beyond the
+        # locked interface on reimport. place_around uses the actual slots.
+        self.rows = {i: 0 if spec.get("side") in ("top", "bottom") else spec["slot"][1]*IO_CELL_SIZE
+                     for i, spec in self.specs.items()}
         self.frames = {}
 
     def _key(self, positions):
@@ -195,6 +209,11 @@ class PinPlan:
             if i not in self.specs:
                 shape = footprint(self.graph.nodes[i]["kind"], pos, (rotations or {}).get(i, 0))
                 points.extend((*shape.body, *shape.inputs, *shape.outputs))
+        return self.place_around(positions, points, limits=limits, y_origin=y_origin,
+                                 margin=margin, row_adjust=row_adjust)
+
+    def place_around(self, positions, points, *, limits=None, y_origin=None, margin=7, row_adjust=None):
+        """Plan public ports around already materialized native and custom footprints."""
         if points:
             xs, ys = zip(*points)
             left, right = min(xs)-margin, max(xs)+margin

@@ -255,12 +255,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
     ap.add_argument("--reserve-tracks", action="store_true",
                     help="Reserve channel tracks for reroute and compact (-l pcl --debug)")
-    ap.add_argument("--pins", help="Keep Foundry pin rows from JSON or circuit.data, expand outward as needed (mode: fixed locks X too)")
+    ap.add_argument("--pins", help="Foundry pins from JSON, circuit.data or a hierarchy pin bundle")
+    ap.add_argument("--module-pins", action="append", default=[], metavar="MODULE=FILE",
+                    help="Constrain a hierarchical definition by module key (repeatable)")
     ap.add_argument("--pin-mode", choices=MODES,
                     help="Override the mode of all supplied pins, including circuit.data")
     ap.add_argument("--pin-policy", choices=("strict", "partial"),
                     help="Require all ports (default: strict) or place missing ports automatically")
-    ap.add_argument("--export-pins", help="Save flat Foundry exterior slots to a new JSON file")
+    ap.add_argument("--export-pins", help="Save actual Foundry slots or a hierarchy pin bundle to a new JSON file")
     ap.add_argument("--layout-seed", type=int, help="Deterministic seed for stable component IDs")
     ap.add_argument("--layout-debug", action="store_true",
                     help="Write structure tree, constraints and placement candidate JSON")
@@ -270,8 +272,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--debug-dir", help="Directory for requested debug outputs")
     ap.add_argument("-q", "--quiet", action="store_true", help="Reduce log output")
     args = ap.parse_args(argv)
-    if not args.pins and (args.pin_mode or args.pin_policy):
-        ap.error("--pin-mode and --pin-policy require --pins")
+    if not (args.pins or args.module_pins) and (args.pin_mode or args.pin_policy):
+        ap.error("--pin-mode and --pin-policy require --pins or --module-pins")
     package_hierarchy = args.hierarchy != "flat"
     if args.debug:
         args.layout_debug = args.routing_debug = args.export_svg = True
@@ -296,9 +298,9 @@ def main(argv: list[str] | None = None) -> int:
         topology_feedback = args.layout in {"auto", "topology"} and not package_hierarchy
         if args.reserve_tracks and (package_hierarchy or args.layout not in ("pcl", "auto")):
             raise ValueError("--reserve-tracks requires -l pcl or auto with --hierarchy flat")
+        if args.module_pins and not package_hierarchy:
+            raise ValueError("--module-pins requires --hierarchy preserve or auto")
         if package_hierarchy:
-            if args.pins or args.export_pins:
-                raise ValueError("Pin maps require --hierarchy flat")
             if args.fallback:
                 raise ValueError("--fallback applies to flat exports only")
             _compile_hierarchy(args, config)
@@ -321,6 +323,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _compile_hierarchy(args, config):
+    from .tc_hierarchy_pins import HierarchyPins
+    pins = HierarchyPins.load(args.pins, args.module_pins, mode=args.pin_mode,
+                              policy=args.pin_policy or "strict")
+    export_path = Path(args.export_pins).resolve() if args.export_pins else None
+    if export_path and (export_path.suffix.lower() != ".json" or export_path.exists()):
+        raise ValueError("--export-pins requires a new .json file")
     if args.layout not in HIERARCHY_MODES:
         raise ValueError(f"Packaged hierarchy supports {', '.join(HIERARCHY_MODES)}")
     if args.layout_debug or args.routing_debug or args.export_svg:
@@ -338,11 +346,11 @@ def _compile_hierarchy(args, config):
         if automatic:
             reference, clocks = map_yosys_to_tc(design, top, **mapping)
             export = export_auto_hierarchy(reference, clocks, package, name, config,
-                                           top_kind=args.target, layout_mode=args.layout, verbose=not args.quiet)
+                                           top_kind=args.target, layout_mode=args.layout, verbose=not args.quiet, pins=pins)
         else:
             export = export_hierarchy(design, top, package, name, config,
                                       top_kind=args.target, layout_mode=args.layout,
-                                      **mapping)
+                                      pins=pins, **mapping)
         if args.verify:
             if not automatic:
                 flat, _ = run_yosys_to_json(args.verilog, top, verbose=not args.quiet)
@@ -351,6 +359,12 @@ def _compile_hierarchy(args, config):
                                     export.clocks, cycles=args.cycles, routed_netlist=export.graph)
             if not args.quiet:
                 print(f"Verified hierarchy against Verilog for {args.cycles} cycles.")
+        if export_path:
+            destination = (package / export_path.relative_to(output)
+                           if export_path.is_relative_to(output) else export_path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open("x", encoding="utf-8") as stream:
+                json.dump(export.pin_maps, stream, ensure_ascii=False, indent=2)
         package.rename(output)
     if not args.quiet:
         print(f"Exported {export.top_kind} top and {len(export.definitions)} Foundry definitions to {output}")
