@@ -48,7 +48,7 @@ class LayoutPolicyTests(unittest.TestCase):
             ),
         )
         bounded = search_plan(graph, recognition, low_budget, "auto", "adaptive")
-        self.assertEqual(bounded.engines[0], "channels")
+        self.assertEqual(bounded.engines[0], "pcl")
         self.assertNotIn("maze", bounded.engines)
 
     def test_accepted_feedback_rebuilds_geometry_from_final_readback(self):
@@ -183,7 +183,7 @@ class LayoutPolicyTests(unittest.TestCase):
         json.dumps(report)
         event = report["rejections"][0]
         self.assertEqual((event["engine"], event["stage"], event["action"]),
-                         ("channels", "export", "next_candidate"))
+                         ("pcl", "export", "next_candidate"))
         self.assertFalse(report["whole_circuit_fallback"])
 
     def test_failure_report_survives_last_engine(self):

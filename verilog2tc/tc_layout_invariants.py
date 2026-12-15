@@ -187,6 +187,21 @@ def check_port_boundaries(components, shapes, *, gaps=(2, 2)):
     """Validate real pin and body extents, including the final decoded board."""
     core = footprint_bounds(shape for c, shape in zip(components, shapes, strict=True)
                             if c["kind"] not in PORT_KINDS)
+    from .tc_pin_map import pin_plan
+    interface = pin_plan()
+    if interface and interface.extended:
+        from .tc_pin_constraints import side_of
+        for i, s in interface.specs.items():
+            side = side_of(s)
+            if not core or not side:
+                continue
+            x0, y0, x1, y1 = footprint_bounds((shapes[i],))
+            gap = gaps[int(s["direction"] == "output")]
+            clearance = {"left": core[0]-x1, "top": core[1]-y1,
+                         "right": x0-core[2], "bottom": y0-core[3]}
+            if clearance[side] < gap:
+                raise ValueError(f"Port {i} intrudes into the {side} access channel")
+        return
     input_edge, output_edge = None, None
     for kind, gap in zip(("cc_input", "cc_output"), gaps, strict=True):
         ports = port_order(components, kind)
@@ -195,8 +210,7 @@ def check_port_boundaries(components, shapes, *, gaps=(2, 2)):
         positions = [components[n]["pos"] for n in ports]
         if any(components[n]["rot"] != 0 for n in ports):
             raise ValueError(f"{kind} must face into the left-to-right interface")
-        from .tc_pin_map import pin_plan
-        if pin_plan() is None and (len({x for x, _ in positions}) != 1 or any(
+        if interface is None and (len({x for x, _ in positions}) != 1 or any(
             a[1] >= b[1] for a, b in zip(positions, positions[1:])
         )):
             raise ValueError(f"{kind} grouping or bus order violated")

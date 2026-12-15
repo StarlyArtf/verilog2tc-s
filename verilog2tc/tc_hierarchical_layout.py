@@ -822,7 +822,7 @@ def render_module(
     """Lay out gates, then connect their boundary terminals to real chip pins."""
     layout_debug = {}
     if any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes):
-        layout_mode = "channels"
+        layout_mode = "pcl"
     pass_through = layout_mode == "pcl-ex"
     canvas_target = "architecture" if architecture else "foundry"
     blob, layout_stats = route_and_emit(

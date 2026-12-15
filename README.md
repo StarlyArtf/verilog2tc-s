@@ -91,7 +91,7 @@ py -m verilog2tc examples/rv32i.v -t rv32i -O0 -l pcl --effort fast --debug -o o
 ```powershell
 py -m verilog2tc examples/rv32i.v -t rv32i -O3 -l pcl --effort fast --debug -o out/rv32i-O3
 py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder -Os -l pcl-ex --debug -o out/decoder-Os
-py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder --field-decode -l channels --effort fast --verify -o out/decoder-fields
+py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder --field-decode -l pcl --effort fast --verify -o out/decoder-fields
 ```
 
 启用 `--field-decode` 后，直接判等和或归约复用同一组比较结果。对于 2～8 位控制输出和按字对齐的动态查表索引，综合器仅在能证明指令无效时原值必为零的情况下，才接入公共有效信号。查表前会检查依赖，避免引入组合环路。
@@ -188,10 +188,11 @@ CLI 有两类入口：
 | --- | --- |
 | `topology` | Stage 4.5。基于真实引脚、共享信号骨架和局部亲和性生成候选，再用布线反馈修正，必要时保留合法回退。 |
 | `pcl` | 生产消费布局（Producer-Consumer Layout，PCL）。先规划输入和中间产物的共享主干线，再按上下游引脚顺序放置元件。适合多端口 RAM 和共享信号密集的扁平电路。 |
-| `channels` | 按逻辑层级或平衡列组织元件，再分配通道和接入轨道。适合需要控制搜索量的大电路。 |
 | `pcl-ex` | 实验性面积优先布局。使用 PCL 产物规划和多高度试放，允许内部元件实体重叠、导线穿过元件，保留引脚和电气检查。仅显式启用。[约束与诊断](docs/workshop-layout.md#pcl-ex) |
 | `maze` | 紧凑网格放置，再用直线、L/Z 形和 A* 绕障布线。 |
-| `auto` | 按规模和功能结构调度 channels、topology、maze 和 pcl。快速档跳过额外物理反馈，标准档和精细档按预算启用反馈，精细档还可跨后端比较已回读的合法方案。 |
+| `auto` | 按规模和功能结构调度 topology、maze 和 pcl。快速档跳过额外物理反馈，标准档和精细档按预算启用反馈，精细档还可跨后端比较已回读的合法方案。 |
+
+原 `channels` 的分列布局、共享通道和预留轨道已纳入 PCL。旧命令 `-l channels` 兼容映射到 `-l pcl`。使用 `-l pcl --reserve-tracks` 或 `-l auto --reserve-tracks` 生成可供压缩工具使用的预留轨道。分层导出不支持该参数。选中 PCL 时，`stats["search"]["pcl_strategy"]` 记录实际使用的策略，分别为共享产物主干 `products`、分列布局 `columns` 和预留轨道 `reserved`。诊断文件中的通道占用数据和历史基准名称仍保留。
 
 ### 工坊引脚的无遮挡规则
 
@@ -201,7 +202,7 @@ CLI 有两类入口：
 
 ### 工坊外壳引脚默认水平弹性
 
-使用 `--pins` 时，已定义引脚的 Y 坐标固定。每个布局引擎先尝试保留全部原格位，允许内部电路平移。原位方案失败且搜索预算允许时，才尝试水平扩张。弹性输入统一向左、弹性输出统一向右移动，同侧弹性引脚保持相对位置。比较合法候选时，依次优先减少移动的旧引脚数、单个引脚最大移动格数和总移动格数，再比较原有布局指标。搜索受布局算法和预算限制。未指定 `--pins` 时仍由布局算法决定位置。
+使用 `--pins` 并沿用默认水平弹性时，已定义引脚的 Y 坐标固定。每个布局引擎先尝试保留全部原格位，允许内部电路平移。原位方案失败且搜索预算允许时，才尝试水平扩张。弹性输入统一向左、弹性输出统一向右移动，同侧弹性引脚保持相对位置。比较合法候选时，依次优先减少移动的旧引脚数、单个引脚最大移动格数和总移动格数，再比较原有布局指标。搜索受布局算法和预算限制。未指定 `--pins` 时仍由布局算法决定位置。
 
 | JSON 端口设置 | X 坐标 | Y 坐标 |
 | --- | --- | --- |
@@ -219,6 +220,29 @@ CLI 有两类入口：
 
 扩张时，命令行会显示两侧移动格数。`--debug` 生成的 `layout_metrics.json` 中，`canvas.pin_planning` 为 `before_routing`，发生扩张时 `canvas.pin_expansion` 记录左右移动量。`--export-pins` 保存最终实际格位和显式指定的模式，不改写原定义文件。
 
+### 四边引脚、分组与移动范围
+
+`direction` 表示信号方向。物理位置由 `side` 指定，取值为 `left`、`right`、`top`、`bottom`。输入可以放在右侧，输出也可以放在顶部。**指定侧必须沿该方向无遮挡**，即使另一侧能引出也不能替代。未指定侧的固定引脚和二维弹性引脚必须至少有一条出路。规划和导出回读均检查该规则。
+
+| `mode` | 位置约束 |
+| --- | --- |
+| `fixed` | 保持原格位，可指定侧 |
+| `horizontal` | 仅向左或向右扩张，默认输入向左、输出向右 |
+| `vertical` | X 固定，必须指定 `top` 或 `bottom`，只允许向外扩张 |
+| `edge` | 必须指定侧，允许沿边滑动及向外扩张 |
+| `flexible` | 可沿 X、Y 移动，优先保留原位，可指定侧 |
+| `auto` | 自动选位，可省略 `slot`，默认输入在左、输出在右。重新导入仍会自动选位 |
+
+- 相同 `group` 的引脚整体平移，保持相对位置，要求模式和物理侧一致。未分组的水平或垂直弹性引脚按模式和侧别一起移动。`edge`、`flexible` 默认独立移动。
+- `max_move` 是相对原格位的最大曼哈顿距离，即 `abs(dx) + abs(dy)`。设为 0 可禁止移动。组内取最严格的限制。`auto` 不接受分组或距离上限。
+- `--export-pins` 保存实际格位及显式设置的约束。四边规划的 `canvas.pin_deltas` 按端口记录位移，`canvas.auto_pins` 记录自动安排的端口。搜索有预算限制，找不到合规方案时拒绝导出。
+
+[四边 RAM 示例](examples/multiport_ram.four-sides.json) 将两个写使能放在顶部并编为一组，地址和数据从左侧接入，两个读结果分别从底部和右侧引出。
+
+```powershell
+py -m verilog2tc examples/multiport_ram.v -l pcl --pins examples/multiport_ram.four-sides.json --debug --verify -o out/ram-four
+```
+
 ### 复用旧接口与新增端口
 
 已有接好线的旧元件时，可以锁定存档里所有引脚，让综合器自动安排新版新增的端口，并导出完整定义。
@@ -227,7 +251,7 @@ CLI 有两类入口：
 py -m verilog2tc examples/multiport_ram.v --pins old/circuit.data --pin-mode fixed --pin-policy partial --export-pins ram.pins.json -o out/new
 ```
 
-- `--pin-mode fixed` 或 `--pin-mode horizontal` 统一覆盖文件中已定义端口的模式，支持 JSON 和 `circuit.data`。省略时沿用各端口原有设置。
+- `--pin-mode` 可用上表中的模式统一覆盖文件中已定义端口的模式，支持 JSON 和 `circuit.data`。省略时沿用各端口原有设置。
 - `--pin-policy strict` 为默认策略，要求端口完整匹配。`--pin-policy partial` 允许缺少端口，仍拒绝未知名称、方向或位宽不符、重复格位。空 JSON 对象按自动布局处理。
 - 新端口优先使用对应侧靠近中心的空行，列位置由内部电路范围和已有引脚决定。导出的 JSON 保存新端口的实际格位，默认水平弹性。下次若要锁定整套接口，使用新 JSON 和 `--pin-mode fixed`。
 - 在 `--debug` 的 `layout_metrics.json` 中，`canvas.pin_movement` 记录旧引脚移动数量 `count`、最大距离 `maximum` 和总距离 `total`，距离以外壳格为单位。有新增引脚时，`canvas.auto_pins` 记录其定义。
@@ -277,7 +301,7 @@ py -m verilog2tc examples/rv32i.v -t rv32i -l pcl --target architecture --hierar
 在相同目标和验证周期下比较两种布局：
 
 ```powershell
-foreach ($mode in @('pcl', 'channels')) {
+foreach ($mode in @('pcl', 'auto')) {
     py -3.14 -m verilog2tc examples/multiport_ram.v -t multiport_ram -l $mode --target architecture --verify -n 500 --debug -o "out/pcl-compare/$mode"
 }
 ```
@@ -294,8 +318,8 @@ foreach ($mode in @('pcl', 'channels')) {
 # 普通编译：使用 auto并验证 200 周期
 py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -o out/bitops/circuit.data -l auto --verify --debug
 
-# 为独立后处理生成带预留轨道的 channels 版图和 layout_debug 元数据
-py -3.14 -m verilog2tc tests/test_alu.v -t full_alu -o out/alu-base -l channels --reserve-tracks --debug
+# 为独立后处理生成带预留轨道的 PCL 版图和 layout_debug 元数据
+py -3.14 -m verilog2tc tests/test_alu.v -t full_alu -o out/alu-base -l pcl --reserve-tracks --debug
 
 # 固定元件位置和旋转重布线，并对照 RTL 验证 200 周期
 py -3.14 -m verilog2tc reroute out/alu-base/circuit.data out/alu-routed -r tests/test_alu.v -t full_alu -n 200 --final-only
@@ -328,7 +352,7 @@ py -3.14 -m verilog2tc compact out/alu-routed/circuit.data out/alu-compact -r te
 
 ### 拓扑布局
 
-未指定 `--pins` 时，`--layout topology` 默认启用 Stage 4.5 布线反馈，合法标准拓扑布局仍作为质量基线参与保护。反馈也会作用于 topology 失败后合法回退到的 channels 板。normal/thorough 对超出扁平拓扑阈值的大电路执行有界局部反馈，fast 会跳过这组额外搜索。指定 `--pins` 时，auto 和 topology 会跳过可能移动端口的整板反馈。`--debug` 会生成 `congestion_heatmap.json` 和 `congestion_heatmap.svg`。
+未指定 `--pins` 时，`--layout topology` 默认启用 Stage 4.5 布线反馈，合法标准拓扑布局仍作为质量基线参与保护。反馈也会作用于 topology 失败后合法回退到的分列布局板。normal/thorough 对超出扁平拓扑阈值的大电路执行有界局部反馈，fast 会跳过这组额外搜索。指定 `--pins` 时，auto 和 topology 会跳过可能移动端口的整板反馈。`--debug` 会生成 `congestion_heatmap.json` 和 `congestion_heatmap.svg`。
 
 ```powershell
 py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -o out/bitops-feedback -l topology --verify --debug
@@ -410,7 +434,7 @@ py -3.14 -m verilog2tc compact-topology --help
 
 ```bash
 python -m verilog2tc tests/test_alu.v -t full_alu -o out/alu-readable --layout-style readable --layout-debug --routing-debug --export-svg
-python -m verilog2tc tests/test_alu.v -o out/channels/full_alu -l channels --reserve-tracks --debug
+python -m verilog2tc tests/test_alu.v -o out/channels/full_alu -l pcl --reserve-tracks --debug
 python -m verilog2tc tests/test_counter_fsm.v -o out/topology/counter_fsm -l topology --debug
 python -m unittest discover -s tests -p test_layout.py
 ```
@@ -451,7 +475,7 @@ python -m unittest discover -s tests -p test_layout.py
 
 ### 拓扑保持型紧凑化
 
-`compact-topology` 从同一个 channels 预留轨道网表和布线结果生成五个阶段的 v16 电路。它会试放选择索引器，压缩可证明安全的通道条带，求解物理坐标约束，再对交叉热点做边界内重布线。每个阶段都导出回读预览和空间利用率报告，并执行 DRC、LVS 及 Icarus 对照。
+`compact-topology` 从同一个 PCL 预留轨道网表和布线结果生成五个阶段的 v16 电路。它会试放选择索引器，压缩可证明安全的通道条带，求解物理坐标约束，再对交叉热点做边界内重布线。每个阶段都导出回读预览和空间利用率报告，并执行 DRC、LVS 及 Icarus 对照。
 
 ```powershell
 python -m verilog2tc compact-topology tests/wide_vector_alu.v -t ALU -o out/topology_compaction/alu
@@ -496,19 +520,19 @@ py -3.14 -m verilog2tc examples/rv32i.v -t rv32i --target architecture --hierarc
 py -3.14 -m verilog2tc examples/rv32i_hierarchical.v -t rv32i_alu --target foundry --hierarchy flat -o out/alu-component --verify
 py -3.14 -m verilog2tc design.v -t top --target architecture --hierarchy preserve -o out/board-package
 py -3.14 -m verilog2tc design.v -t top --target foundry --hierarchy preserve -o out/component-package
-py -3.14 -m verilog2tc design.v -t top --target architecture --hierarchy auto -l channels --verify -o out/auto-package
+py -3.14 -m verilog2tc design.v -t top --target architecture --hierarchy auto -l pcl --verify -o out/auto-package
 ```
 
 层次包名由顶层模块名自动生成，字母、数字、下划线和连字符以外的连续字符会替换为下划线。`--organization` 只影响布局空间组织。
 
 Architecture 使用单比特按钮、多比特常量和输出探针。平面导出按真实器件引脚位置对齐已有接线。多比特输入常量初始为 0，测试时需要手动设置。隐式全局时钟仍由游戏驱动。`--verify` 从 v16 回读接线，将输入测试器件作为可施加激励的逻辑端口，与 RTL 比较。该检查不模拟手动操作。
 
-平面导出接受文件名或目录，默认使用 auto。两种层次包都要求指定新目录，支持 `auto`（默认）、`channels`、`topology`、`pcl` 和 `pcl-ex`。`pcl-ex` 的穿体规则适用于模块内的原生器件，并保留子元件外形、工坊外部端口和引脚的接线间距。子模块以工坊元件符号布局，相同定义复用元件 ID。包内的 `hierarchy.json` 记录顶层和各子元件文件路径、实例、引脚、布局与实际画布。
+平面导出接受文件名或目录，默认使用 auto。两种层次包都要求指定新目录，支持 `auto`（默认）、`topology`、`pcl` 和 `pcl-ex`。`pcl-ex` 的穿体规则适用于模块内的原生器件，并保留子元件外形、工坊外部端口和引脚的接线间距。子模块以工坊元件符号布局，相同定义复用元件 ID。包内的 `hierarchy.json` 记录顶层和各子元件文件路径、实例、引脚、布局与实际画布。
 
 `--hierarchy auto` 先展平 RTL，再按数据依赖和跨区引脚数，从已技术映射的 TC 网表选取组合逻辑块。单个 Verilog 模块中的逻辑也可以折叠。寄存器、时钟和原生 RAM 保留在顶层，具有相同器件和接线的区块可以复用同一个子元件定义。没有合适区块时，包内只有顶层。折叠减少的是顶层的原生器件数量，各子元件和顶层仍各自接受画布和布线检查。
 
 产品阶段 5 进一步把综合后保留的 `instance_paths` 转为递归模块作用域。normal/thorough
-的 `auto/channels` 会加入 `hierarchical-regions` 候选，并把模块作为整体参与
+的 `auto` 会加入 `hierarchical-regions` 候选，并把模块作为整体参与
 Macro 反馈；fast 档跳过。`--debug` 写出 `hierarchy_scopes.json`。该候选仍需通过
 结构、DRC、LVS、回读和画布检查，不会绕过质量比较。详见
 [递归 Macro 与层次化布局](docs/roadmap-phase5-hierarchical-macros.md)。

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .tc_layout_config import (
-    LAYOUT_MODES,
+    LAYOUT_MODES, canonical_layout,
     GeometryOptions,
     HierarchyOptions,
     LayoutConfig,
@@ -134,6 +134,7 @@ class ConfigResolver:
         json_path: str | Path | None = None,
         cli_overrides: Mapping[str, Any] | None = None,
     ) -> ResolvedConfig:
+        mode = canonical_layout(mode)
         if mode not in LAYOUT_MODES:
             raise ValueError(f"Unknown layout mode: {mode}")
         cli = {

@@ -2,32 +2,12 @@
 from heapq import heappop, heappush
 from typing import NamedTuple
 
+from .tc_pin_constraints import _open_sides, extended, new_slots, plan_slots
 from .tc_geometry import external_offset, footprint, IO_CELL_SIZE
 from .tc_workshop import LOW, HIGH
 
 
 DIRECTIONS = {"cc_input": "input", "cc_output": "output"}
-
-
-def _open_sides(slots, occupied=()):
-    """A slot sees the outside iff it is an extreme point on its row or column."""
-    rows, columns = {}, {}
-    for x, y in set(slots).union(occupied):
-        left, right = rows.get(y, (x, x))
-        top, bottom = columns.get(x, (y, y))
-        rows[y] = min(left, x), max(right, x)
-        columns[x] = min(top, y), max(bottom, y)
-    result = {}
-    for (x, y), name in slots.items():
-        left, right = rows[y]
-        top, bottom = columns[x]
-        sides = [side for side, clear in (
-            ("left", x == left), ("right", x == right),
-            ("up", y == top), ("down", y == bottom)) if clear]
-        if not sides:
-            raise ValueError(f"Pin {name!r} at exterior slot {(x, y)} blocked on all four sides")
-        result[name] = sides
-    return result
 
 
 def _group(spec):
@@ -53,6 +33,7 @@ class PinPlacement(NamedTuple):
     right: int
     auto_pins: dict
     movement: dict
+    deltas: dict | None = None
 
 
 def _new_ports(ports, supplied):
@@ -83,11 +64,22 @@ class PinPlan:
         self.graph = graph
         ports = [n for n in graph.nodes if n["kind"] in DIRECTIONS]
         self.supplied = {n["id"]: dict(pins[n["label"]]) for n in ports if n["label"] in pins}
-        if preserve:
+        self.extended = extended(pins)
+        self.preserve = preserve
+        if self.extended:
+            automatic = {}
+            for n in ports:
+                i = n["id"]
+                if i not in self.supplied or self.supplied[i].get("mode") == "auto":
+                    automatic[i] = self.supplied.pop(i, dict(direction=DIRECTIONS[n["kind"]],
+                                                            bits=n["bits"], mode="auto"))
+            self.new = new_slots(ports, self.supplied, automatic)
+        else:
+            self.new = _new_ports(ports, self.supplied)
+        if preserve and not self.extended:
             for spec in self.supplied.values():
                 spec["mode"] = "fixed"
             _open_sides({tuple(s["slot"]): i for i, s in self.supplied.items()})
-        self.new = _new_ports(ports, self.supplied)
         self.specs = {**self.supplied, **self.new}
         self.counts = {side: sum(_group(s) == side for s in self.supplied.values())
                        for side in ("input", "output")}
@@ -208,25 +200,36 @@ class PinPlan:
             left, right = min(xs)-margin, max(xs)+margin
             cy = (min(ys)+max(ys))//2
         else:
-            xs = ()
+            xs = ys = ()
             left = right = cy = 0
         if limits is not None:
             left, right = limits
         if y_origin is not None:
             cy = y_origin
-        cx, dl, dr = self._origin(left, right, xs)
-        occupied = {external_offset((x-cx, y-cy)) for x, y in points}
-        slots, auto, dl, dr = self._clear_slots(cx, left, right, dl, dr, occupied)
+        deltas = None
+        if self.extended:
+            # Use the actual core envelope. Left/right channel reservations
+            # assume a two-sided interface and do not constrain other faces.
+            bounds = dict(left=min(xs, default=0)-5, right=max(xs, default=0)+5,
+                          top=min(ys, default=0)-5, bottom=max(ys, default=0)+5)
+            (cx, cy), slots, auto, deltas, movement = plan_slots(
+                self, points, ((left+right)//2, cy), bounds)
+            dl = dr = 0
+        else:
+            cx, dl, dr = self._origin(left, right, xs)
+            occupied = {external_offset((x-cx, y-cy)) for x, y in points}
+            slots, auto, dl, dr = self._clear_slots(cx, left, right, dl, dr, occupied)
+            count, maximum, total = self._cost(dl, dr)
+            movement = dict(count=count, maximum=maximum, total=total)
         for (x, y), i in slots.items():
             px = cx+x*IO_CELL_SIZE
-            if points:
+            if points and not self.extended:
                 if self.specs[i]["direction"] == "input":
                     px = max(px-3, min(left, px))
                 else:
                     px = min(px+3, max(right, px))
             positions[i] = (px, cy+y*IO_CELL_SIZE+(row_adjust or {}).get(i, 0))
-        count, maximum, total = self._cost(dl, dr)
         self.frames[self._key(positions)] = PinPlacement(
             (-cx, -cy), dl, dr, {self.graph.nodes[i]["label"]: s for i, s in auto.items()},
-            dict(count=count, maximum=maximum, total=total))
+            movement, deltas)
         return positions

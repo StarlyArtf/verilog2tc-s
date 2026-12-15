@@ -294,7 +294,15 @@ def route_channels(
         node: (column_x[column] - x_offset, row_y[row] + offsets[node] - y_offset)
         for node, (column, row) in slots.items()
     }
-    if interface:
+    multi_side = interface and interface.extended
+    if multi_side:
+        interface.place(positions)
+        # Expose both ends of each external track beyond the internal rails.
+        track_edges = {
+            "input": min(column_x[c]-left_space[c] for c in range(len(columns))) - x_offset,
+            "output": max(column_x[c]+right_space[c] for c in range(len(columns))) - x_offset,
+        }
+    elif interface:
         # Keep horizontal escapes clear of other I/O joins. Select the
         # subcell before any wires are drawn; every row retains its slot.
         joins_by_side = defaultdict(set)
@@ -348,6 +356,11 @@ def route_channels(
         for pin in pins:
             cx, cy = positions[pin.node]
             if pin.node in external:
+                if multi_side:
+                    band, lane = horizontal[net]
+                    joins.append((track_edges[external[pin.node]["direction"]],
+                                  band_y[band]+lane*pitch-y_offset))
+                    continue
                 band, lane = horizontal[net]
                 x, y, trunk_y = rails[pin.node], cy+y_offset, band_y[band]+lane*pitch
             else:
@@ -386,7 +399,53 @@ def route_channels(
             for net, (band, lane) in horizontal.items()
         }
         trace["global_routes"].update({net: {"direct": True} for net in straight})
+    if multi_side:
+        wires = _attach_ports(graph, positions, wires, nets, external, net_info, config, pin_escape)
+        if trace is not None:
+            trace["pin_routing"] = "maze"
     return positions, wires
+
+
+def _attach_ports(graph, positions, wires, terminals, external, net_info, config, escape):
+    """Retain complete channel trees, connecting only their missing I/O branches."""
+    from .tc_route import MazeRouter
+    router = MazeRouter(graph, positions, pad=escape+4, config=config, nets=net_info)
+    if config:
+        router.expansion_limit = config.optimization.routing_search_budget * max(1, len(external))
+    router.quick_escape = True
+    router.heuristic_weight = 2
+    invalid = set()
+    for wire in wires:
+        net, points = wire["net_id"], wire["points"]
+        if net in invalid or points[0] == points[-1]:
+            continue
+        if not router._can_commit(net, points):
+            router._uncommit_net(net)
+            invalid.add(net)
+        else:
+            router._commit_vertices(net, points)
+    endpoints = defaultdict(list)
+    for point, net in router.pin_net.items():
+        endpoints[net].append(point)
+    for net in sorted(invalid):
+        pins = endpoints[net]
+        if not router._route_net(net, pins[0], pins[1:]):
+            raise AssertionError(f"Cannot repair obstructed channel {net}")
+    for net, pins in terminals.items():
+        if net in invalid:
+            continue
+        missing = [(positions[p.node][0]+p.dx, positions[p.node][1]+p.dy)
+                   for p in pins if p.node in external]
+        if not missing:
+            continue
+        if router.net_paths.get(net):
+            source = router.net_paths[net][0][0]
+        else:
+            source, *missing = endpoints[net]
+        if missing and not router._route_net(net, source, missing):
+            raise AssertionError(f"Cannot attach exterior pin to channel {net}")
+    return [dict(wire, net_id=net) for net in router.net_paths
+            for wire in router.export_wires([net])]
 
 
 @dataclass

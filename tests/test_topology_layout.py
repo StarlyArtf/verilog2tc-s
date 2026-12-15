@@ -230,7 +230,7 @@ class TopologyIntegrationTests(unittest.TestCase):
             final = (directory / "preview.svg").read_text(encoding="utf-8")
             self.assertNotEqual(key_nets, final)
 
-    def test_topology_failure_falls_back_to_channels(self):
+    def test_topology_failure_falls_back_to_pcl(self):
         graph = chain_graph()
         debug = {}
         with patch(
@@ -241,7 +241,7 @@ class TopologyIntegrationTests(unittest.TestCase):
                 graph, layout="topology", verbose=False, debug=debug,
             )
         self.assertTrue(blob)
-        self.assertEqual(stats["search"]["selected_engine"], "channels")
+        self.assertEqual(stats["search"]["selected_engine"], "pcl")
         self.assertTrue(any(
             item.get("candidate") == "topology-adaptive"
             for item in debug["rejected"]

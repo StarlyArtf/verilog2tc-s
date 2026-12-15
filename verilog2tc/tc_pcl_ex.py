@@ -16,6 +16,9 @@ from .tc_workshop import CANVASES, require_size
 
 def check_boundary(parts, shapes, wires):
     check_port_boundaries(parts, shapes, gaps=(1, 1))
+    from .tc_pin_map import pin_plan
+    if (interface := pin_plan()) and interface.extended:
+        return  # Wires may escape on any face. Pin rays are checked on readback.
     for part, shape in zip(parts, shapes, strict=True):
         if part["kind"] == "cc_input":
             if any(x < shape.output[0] for w in wires for x, _ in w["points"]):
@@ -294,12 +297,13 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
                 graph, positions, pad=2, config=config, nets=nets,
                 ignore_bodies=True,
             )
-            for node in graph.nodes:
-                shape = router.footprints[node["id"]]
-                if node["kind"] == "cc_input":
-                    router.xmin = shape.output[0]
-                elif node["kind"] == "cc_output":
-                    router.xmax = shape.inputs[0][0]
+            if not (interface and interface.extended):
+                for node in graph.nodes:
+                    shape = router.footprints[node["id"]]
+                    if node["kind"] == "cc_input":
+                        router.xmin = shape.output[0]
+                    elif node["kind"] == "cc_output":
+                        router.xmax = shape.inputs[0][0]
             ok, failed = router.route_all(
                 config.routing.ripup_iterations, fanout_first=True,
             )
@@ -332,13 +336,14 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
             )
         if interface:
             interface.place(pos, margin=max(6, gap[0]+4))
-        router = MazeRouter(graph, pos, pad=0, config=config, nets=nets, ignore_bodies=True)
-        for node in graph.nodes:
-            shape = router.footprints[node["id"]]
-            if node["kind"] == "cc_input":
-                router.xmin = shape.output[0]
-            elif node["kind"] == "cc_output":
-                router.xmax = shape.inputs[0][0]
+        router = MazeRouter(graph, pos, pad=5 if interface and interface.extended else 0, config=config, nets=nets, ignore_bodies=True)
+        if not (interface and interface.extended):
+            for node in graph.nodes:
+                shape = router.footprints[node["id"]]
+                if node["kind"] == "cc_input":
+                    router.xmin = shape.output[0]
+                elif node["kind"] == "cc_output":
+                    router.xmax = shape.inputs[0][0]
         margin = min((CANVASES[config.canvas_target][1]-height)//2, 10)
         dense = (gap in gaps and not consumer_order) or (pins_only and gap[0] <= 3)
         pad = min(margin, 2 if dense else 10)

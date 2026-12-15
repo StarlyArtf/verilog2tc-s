@@ -14,10 +14,11 @@ from collections import Counter
 from .equivalence import verify_against_iverilog
 from .tc_cost import parse_level, select_layout
 from .tc_config_resolver import ConfigResolver, ResolvedConfig
-from .tc_layout_config import HIERARCHY_MODES, LAYOUT_MODES, LayoutConfig
+from .tc_layout_config import HIERARCHY_MODES, LAYOUT_MODES, LayoutConfig, canonical_layout
 from .tc_layout_debug import write_debug
 from .tc_hierarchical import export_auto_hierarchy, export_hierarchy
 from .tc_route import route_and_emit
+from .tc_pin_constraints import MODES, OPTIONS
 from .tc_primitives import DECODER_PIN
 from .tech_map import map_yosys_to_tc
 from .yosys_frontend import run_yosys_to_json
@@ -164,8 +165,7 @@ def compile_verilog_to_tc(
         if export_pins:
             data = validate_pins(pin_map(blob), tc_ir)
             for name, spec in (locked_pins or {}).items():
-                if "mode" in spec:
-                    data[name]["mode"] = spec["mode"]
+                data[name].update({key: spec[key] for key in OPTIONS if key in spec})
             path = Path(export_pins)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8") as stream:
@@ -189,6 +189,9 @@ def compile_verilog_to_tc(
         if expansion := stats.get("canvas", {}).get("pin_expansion"):
             print(f"      Pin columns expanded by {expansion['left']} slots left, "
                   f"{expansion['right']} right. Check parent circuit connections.")
+        elif (movement := stats.get("canvas", {}).get("pin_movement")) and movement["count"]:
+            print(f"      Moved {movement['count']} pins by up to {movement['maximum']} slots. "
+                  "Check parent circuit connections.")
         status = ("experimental: component bodies ignored, pin and wire checks passed"
                   if layout == "pcl-ex" else "0 DRC!")
         print(
@@ -228,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
     ap.add_argument("-O", "--opt-level", type=parse_level, choices=(0, 1, 2, 3, "s", "fast"), default=2,
                     help="TC optimization: 0 baseline, 1 local simplification, 2 global (default), 3 balanced search, s size, fast estimated simulation work")
-    ap.add_argument("-l", "--layout", choices=LAYOUT_MODES, default="auto",
+    ap.add_argument("-l", "--layout", type=canonical_layout, choices=LAYOUT_MODES, default="auto",
                     help="Placement and routing strategy (default: auto). PCL is Producer-Consumer Layout: it plans shared signal trunks before placing components. Experimental pcl-ex adds area-first pass-through packing with external I/O rails.")
     ap.add_argument("--fallback", choices=("strict", "local", "adaptive"),
                     help="Flat export recovery: same backend only, local repair, or backend switch")
@@ -251,9 +254,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="Flatten RTL (default), preserve RTL instances, or package automatic partitions")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
     ap.add_argument("--reserve-tracks", action="store_true",
-                    help="Reserve channel tracks for reroute and compact (-l channels --debug)")
+                    help="Reserve channel tracks for reroute and compact (-l pcl --debug)")
     ap.add_argument("--pins", help="Keep Foundry pin rows from JSON or circuit.data, expand outward as needed (mode: fixed locks X too)")
-    ap.add_argument("--pin-mode", choices=("fixed", "horizontal"),
+    ap.add_argument("--pin-mode", choices=MODES,
                     help="Override the mode of all supplied pins, including circuit.data")
     ap.add_argument("--pin-policy", choices=("strict", "partial"),
                     help="Require all ports (default: strict) or place missing ports automatically")
@@ -291,8 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cycles < 1:
             raise ValueError("--cycles must be positive")
         topology_feedback = args.layout in {"auto", "topology"} and not package_hierarchy
-        if args.reserve_tracks and (package_hierarchy or args.layout != "channels"):
-            raise ValueError("--reserve-tracks requires -l channels --hierarchy flat")
+        if args.reserve_tracks and (package_hierarchy or args.layout not in ("pcl", "auto")):
+            raise ValueError("--reserve-tracks requires -l pcl or auto with --hierarchy flat")
         if package_hierarchy:
             if args.pins or args.export_pins:
                 raise ValueError("Pin maps require --hierarchy flat")

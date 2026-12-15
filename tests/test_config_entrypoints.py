@@ -71,7 +71,7 @@ class ConfigEntryPointTests(unittest.TestCase):
                     "test.v", "-t", "top", "-o", str(Path(root) / "out"),
                     "--local-geometry", "--effort", "thorough",
                 ])
-            self.assertEqual(resolve.call_args.kwargs["mode"], "channels")
+            self.assertEqual(resolve.call_args.kwargs["mode"], "pcl")
             self.assertEqual(resolve.call_args.kwargs["cli_overrides"]["effort"], "thorough")
 
 

@@ -48,7 +48,7 @@ class DecoderBackends(unittest.TestCase):
                     self.files, str(Path(tmp) / mode), layout=mode, fallback="strict",
                     layout_config=ConfigResolver.resolve(mode=mode).config,
                     topology_feedback=mode == "topology", verify=True, cycles=64, verbose=False)
-                self.assertEqual(stats["search"]["selected_engine"], mode)
+                self.assertEqual(stats["search"]["selected_engine"], "pcl" if mode == "channels" else mode)
                 self.assertFalse(stats["search"]["whole_circuit_fallback"])
                 self.assertEqual(stats["verification"]["cycles_verified"], 64)
                 self.assertEqual(stats["layout_metrics"]["mandatory_invariant_failures"], 0)

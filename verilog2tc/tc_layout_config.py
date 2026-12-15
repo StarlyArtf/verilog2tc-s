@@ -8,8 +8,13 @@ from pathlib import Path
 from typing import Any
 
 
-LAYOUT_MODES = ("auto", "channels", "pcl", "topology", "maze", "pcl-ex")
-HIERARCHY_MODES = ("auto", "channels", "topology", "pcl", "pcl-ex")
+LAYOUT_MODES = ("auto", "pcl", "topology", "maze", "pcl-ex")
+HIERARCHY_MODES = ("auto", "topology", "pcl", "pcl-ex")
+
+
+def canonical_layout(mode):
+    """Accept old scripts without advertising a separate channel backend."""
+    return "pcl" if mode == "channels" else mode
 
 
 @dataclass(frozen=True)

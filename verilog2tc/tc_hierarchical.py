@@ -202,7 +202,8 @@ def _validate_package(name, top_kind, layout_mode):
         raise ValueError("Hierarchy name must use letters, digits, underscores or hyphens")
     if top_kind not in ("architecture", "foundry"):
         raise ValueError(f"Unknown hierarchy top kind: {top_kind}")
-    if layout_mode not in HIERARCHY_MODES:
+    from .tc_layout_config import canonical_layout
+    if canonical_layout(layout_mode) not in HIERARCHY_MODES:
         raise ValueError(f"Unknown hierarchy layout mode: {layout_mode}")
 
 

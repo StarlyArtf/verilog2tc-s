@@ -534,7 +534,7 @@ def main(argv=None):
     if opts.output.exists():
         parser.error(f"Choose a new output directory: {opts.output}")
     resolved = ConfigResolver.resolve(
-        mode="channels",
+        mode="pcl",
         json_path=opts.layout_config,
         cli_overrides={
             "objective": opts.objective,
@@ -545,12 +545,12 @@ def main(argv=None):
             "layout_style": opts.layout_style,
         },
     )
-    ConfigResolver.record_mode_usage(resolved, "channels")
+    ConfigResolver.record_mode_usage(resolved, "pcl")
     config = resolved.config
     design, top = run_yosys_to_json(opts.rtl, opts.top)
     graph, clocks = map_yosys_to_tc(design, top)
     debug = {}
-    blob, _ = route_and_emit(graph, layout="channels", reserve_tracks=True, config=config, debug=debug, verbose=False)
+    blob, _ = route_and_emit(graph, layout="pcl", reserve_tracks=True, config=config, debug=debug, verbose=False)
     stages, trace = compact_topology(graph, parse_circuit_bytes(blob), debug, config)
     baseline = stages["baseline"]
     recognition = debug["recognition"]
@@ -578,7 +578,7 @@ def main(argv=None):
     }
     opts.output.mkdir(parents=True)
     (opts.output/"effective_config.json").write_text(
-        json.dumps(resolved.debug_dict(layout_mode="channels"), indent=2)+"\n",
+        json.dumps(resolved.debug_dict(layout_mode="pcl"), indent=2)+"\n",
         encoding="utf-8",
     )
     reports = {}

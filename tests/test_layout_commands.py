@@ -1,5 +1,6 @@
 import io
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 from verilog2tc.cli import main
 from verilog2tc.tc_ir import TCNetlist
@@ -30,7 +31,7 @@ class LayoutCommandTests(unittest.TestCase):
             for mode in ("auto", "channels"):
                 with self.subTest(width=width, mode=mode):
                     _, stats = route_and_emit(g, layout=mode, verbose=False)
-                    self.assertEqual(stats["layout"], "channels-reserved")
+                    self.assertEqual(stats["layout"], "pcl-reserved")
                     self.assertFalse(stats["search"]["whole_circuit_fallback"])
 
     def test_auto_includes_pcl_and_excludes_removed_modes(self):
@@ -39,4 +40,43 @@ class LayoutCommandTests(unittest.TestCase):
         _, stats = route_and_emit(g, verbose=False)
         engines = stats["search"]["engines"]
         self.assertIn("pcl", engines)
-        self.assertFalse({"semantic", "constructive"}.intersection(engines))
+        self.assertFalse({"channels", "semantic", "constructive"}.intersection(engines))
+
+    def test_channel_cli_alias_and_reserved_routes_use_pcl(self):
+        from verilog2tc.tc_layout_config import HIERARCHY_MODES, LAYOUT_MODES
+        self.assertNotIn("channels", LAYOUT_MODES)
+        self.assertNotIn("channels", HIERARCHY_MODES)
+        with patch("verilog2tc.cli.compile_verilog_to_tc") as compile_board:
+            self.assertEqual(main(["a.v", "-o", "out", "-l", "channels", "--reserve-tracks"]), 0)
+            self.assertEqual(compile_board.call_args.kwargs["layout"], "pcl")
+            self.assertTrue(compile_board.call_args.kwargs["reserve_tracks"])
+        for layout in ("auto", "pcl", "channels"):
+            g = TCNetlist("reserve")
+            g.cc_output(g.not1(g.cc_input(1, "a")), 1, "y")
+            debug = {}
+            blob, stats = route_and_emit(g, layout=layout, reserve_tracks=True, verbose=False, debug=debug)
+            self.assertTrue(blob)
+            self.assertEqual(stats["search"]["engines"], ("pcl",))
+            self.assertEqual(stats["search"]["pcl_strategy"], "reserved")
+            self.assertIn("schematic", debug["trace"])
+
+    def test_pcl_column_recovery_with_thorough_auto(self):
+        g = TCNetlist("inverter")
+        g.cc_output(g.not1(g.cc_input(1, "a")), 1, "y")
+        config = ConfigResolver.resolve(mode="auto", cli_overrides={"effort": "thorough"}).config
+        debug = {}
+        route_and_emit(g, layout="auto", config=config, verbose=False, debug=debug)
+        trial = next(t for t in debug["engine_trials"] if t["engine"] == "pcl")
+        names = [c["name"] for c in trial["candidates"]]
+        self.assertTrue(any(name.startswith("pcl-") for name in names))
+        self.assertTrue(any(name.startswith(("balanced-", "layered-")) for name in names))
+
+    def test_pcl_can_recover_with_columns_without_engine_switch(self):
+        g = TCNetlist("recover")
+        g.cc_output(g.not1(g.cc_input(1, "a")), 1, "y")
+        with patch("verilog2tc.tc_pcl.plan_products", side_effect=ValueError("no trunk")):
+            blob, stats = route_and_emit(g, layout="pcl", fallback="adaptive", verbose=False)
+        self.assertTrue(blob)
+        self.assertEqual(stats["search"]["pcl_strategy"], "columns")
+        self.assertFalse(stats["search"]["whole_circuit_fallback"])
+        self.assertTrue(any(item["error"] == "no trunk" for item in stats["search"]["rejections"]))

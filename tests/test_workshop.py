@@ -94,7 +94,7 @@ class WorkshopTests(unittest.TestCase):
     def test_fast_columns_preserve_rigid_regions(self):
         for graph in (register_bank(), ripple(4)):
             data, stats = route_and_emit(graph, config=config("fast"), fallback="strict", verbose=False)
-            self.assertEqual(stats["search"]["selected_engine"], "channels")
+            self.assertEqual(stats["search"]["selected_engine"], "pcl")
             self.assertEqual(stats["layout_metrics"]["mandatory_invariant_failures"], 0)
             validate_layout(graph, parse_circuit_bytes(data, legacy_fallback=False))
 

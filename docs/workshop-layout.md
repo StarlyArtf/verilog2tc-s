@@ -13,11 +13,11 @@ py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -l topology --fallback
 
 | 档位 | 小电路上限（TC-IR 节点） | 候选上限 / 局部细化轮数 | topology 展开 / 布线搜索预算 | 自动策略 |
 |---|---:|---:|---:|---|
-| fast 快速 | 64 | 16 / 1 | 6000 / 12000 | 小型普通逻辑优先 maze。含寄存器组、进位链、重复结构或 MUX 树以及较大电路优先 channels。首个合法解即停，通道跳过交换和绕线优化。 |
-| normal 标准 | 96 | 32 / 3 | 12000 / 24000 | 刚性和柔性区域混合时优先在共享网格上组合局部策略。其余小电路优先 topology。大型扁平组合电路若存在多个高扇出网络、较高的实际引脚密度和共享网络压力，且搜索预算足够，则先尝试 maze；预算不足或重复刚性结构占比较高时优先 topology/channels。后端内继续优化，取得合法结果后停止跨后端搜索。 |
+| fast 快速 | 64 | 16 / 1 | 6000 / 12000 | 小型普通逻辑优先 maze。含寄存器组、进位链、重复结构或 MUX 树以及较大电路优先 PCL 分列布局。首个合法解即停，通道跳过交换和绕线优化。 |
+| normal 标准 | 96 | 32 / 3 | 12000 / 24000 | 刚性和柔性区域混合时优先在共享网格上组合局部策略。其余小电路优先 topology。大型扁平组合电路若存在多个高扇出网络、较高的实际引脚密度和共享网络压力，且搜索预算足够，则先尝试 maze；预算不足或重复刚性结构占比较高时优先 topology 或 PCL 分列布局。后端内继续优化，取得合法结果后停止跨后端搜索。 |
 | thorough 精细 | 128 | 48 / 5 | 24000 / 48000 | 小电路最多比较 3 个成功后端，大电路最多 2 个。尝试更宽的列布局并以回读结果评分。 |
 
-预算是各算法的搜索参数，耗时还取决于连线规模和拥塞程度。精细档可能选出与标准档相同的方案。可用 JSON 覆盖具体参数。层次导出默认 `auto`，也支持 `channels`、`topology`、`pcl` 和 `pcl-ex`。含原生 SRAM 的模块仍使用 `channels`。
+预算是各算法的搜索参数，耗时还取决于连线规模和拥塞程度。精细档可能选出与标准档相同的方案。可用 JSON 覆盖具体参数。层次导出默认 `auto`，也支持 `topology`、`pcl` 和 `pcl-ex`。含原生 SRAM 的模块使用 `pcl`。
 
 自动通道布局先保留已选中的 Carry、Repeat 和 Register Bank，再为链、分支、汇聚、附属元件和自由逻辑分别试放置，详见[区域协作与验收](regional-layout.md)。对重复区域传播通道间距，检查抽象槽位和布线后的真实坐标。跨后端比较采用同一套面积、线长、交叉等布局代价及语义评分。精细档的并列备选失败不会使已验证的方案失效。
 
@@ -28,10 +28,10 @@ py -3.14 -m verilog2tc tests/test_bitops.v -t bitops_unit -l topology --fallback
 ## 回退范围
 
 - `strict` 只用首选后端，并关闭拓扑局部恢复及构造式恢复。仍可尝试该算法固有的放置和布线变体。
-- `local` 限于同一后端，允许配置启用的局部修复。topology 的 Maze 布线失败时，禁止通过 channels 重排整板。
+- `local` 限于同一后端，允许配置启用的局部修复。topology 的 Maze 布线失败时，禁止通过分列布局重排整板。
 - `adaptive` 允许切换整个后端。显式指定后端时优先用它，失败才换。自动精细档也可主动比较多个成功后端。
 
-`fallback_scopes` 区分后端切换（`engine_switch`）、整板重排（`global_relayout`）、保留位置后取消种子重新布线（`global_reroute`）和局部替换（`local_replacement`）。前两种计入整板回退。topology 内部改用 channels 重排时，最终方案标为 `topology-channels-fallback`。
+`fallback_scopes` 区分后端切换（`engine_switch`）、整板重排（`global_relayout`）、保留位置后取消种子重新布线（`global_reroute`）和局部替换（`local_replacement`）。前两种计入整板回退。topology 内部改用分列布局重排时，最终方案标为 `topology-channels-fallback`。
 
 auto 和 topology 默认 adaptive，其他显式后端默认 local。层次导出不接受此开关。用 `--layout-debug` 查看 `layout_debug/layout_search.json` 中的策略、每次尝试、用时、拒绝原因和整板回退标记。最终尺寸、边界和偏移在 `layout_metrics.json` 的 `canvas` 字段。工坊元件也保留原 `workshop` 字段。候选坐标使用各自的搜索坐标系，最终组件坐标以回读文件为准。
 
@@ -66,7 +66,7 @@ py -3.14 -m verilog2tc tests/fixtures/decoder/Decoder.sv tests/fixtures/decoder/
 
 ## 区域折叠与局部间距修复
 
-`-l channels --reserve-tracks` 先按目标画布测量实体、真实引脚和外部端口。原布局超限时，按多个行宽折叠完整的功能阶段，重新安排控制元件和边界端口。对能放入画布的变体，优先采用网络包围盒半周长总和较小的方案，再分配轨道。最终导出仍按包含导线的完整范围校验。调试文件 `schematic_trace.json` 的 `canvas_trials` 列出试放尺寸及选中的规划。
+`-l pcl --reserve-tracks` 先按目标画布测量实体、真实引脚和外部端口。原布局超限时，按多个行宽折叠完整的功能阶段，重新安排控制元件和边界端口。对能放入画布的变体，优先采用网络包围盒半周长总和较小的方案，再分配轨道。最终导出仍按包含导线的完整范围校验。调试文件 `schematic_trace.json` 的 `canvas_trials` 列出试放尺寸及选中的规划。
 
 搜索预算不足而改用预留种子几何时，`fallback_components` 和 `fallback_component_ids` 记录实际恢复的元件及编号；不再固定报告为零。该值只统计最终选中方案中确实使用 `reserved fallback geometry` 的元件。
 
@@ -103,7 +103,7 @@ Semantic 的每个可放入画布的结构铺排先比较普通通道布线和�
 py -3.14 -m verilog2tc tests/fixtures/decoder/Decoder.sv tests/fixtures/decoder/ImmGen.sv -o out/pcl-ex --layout pcl-ex --layout-debug --verify -n 64
 ```
 
-`pcl-ex` 合并了原面积优先布局和 PCL-guided 穿体路径，可显式用于平面或层次导出。层次导出允许导线穿过模块内的原生器件，子元件外形、工坊外部端口、引脚和电气间距仍受检查。`--layout auto` 不会自动选择该引擎，平面 `pcl-ex` 也不会跨后端回退。含原生 SRAM 的层次模块使用 `channels`。旧的 `blackbox` 和 `blackbox-extreme` 名称已移除。
+`pcl-ex` 合并了原面积优先布局和 PCL-guided 穿体路径，可显式用于平面或层次导出。层次导出允许导线穿过模块内的原生器件，子元件外形、工坊外部端口、引脚和电气间距仍受检查。`--layout auto` 不会自动选择该引擎，平面 `pcl-ex` 也不会跨后端回退。含原生 SRAM 的层次模块使用 `pcl`。旧的 `blackbox` 和 `blackbox-extreme` 名称已移除。
 
 - 输入在左，输出在右。两组端口按声明分组和总线位序排列，同侧端口中心间距为 8 个布线格。端口过多时报告画布溢出。导线不能越过左右端口引脚，整板导出会将端口替换为控件和探针。
 - 试放时用真实引脚坐标排除冲突，允许内部元件实体重叠、引脚落在其他元件实体内、导线穿过普通实体。加法器进位输入和输出等辅助引脚即使未参与网表，也必须避开其他引脚、导线和其他辅助引脚。

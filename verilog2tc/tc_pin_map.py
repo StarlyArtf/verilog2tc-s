@@ -7,7 +7,10 @@ from pathlib import Path
 from .tc_binary import parse_circuit_bytes
 from .tc_geometry import external_offset, footprint, IO_CELL_SIZE
 from .tc_workshop import LOW, HIGH
-from .tc_pin_planner import DIRECTIONS, PinPlan, _group, _open_sides, _shifted
+from .tc_pin_constraints import (
+    MODES, OPTIONS, RAYS, _open_sides, check_options, extended, group_key, legal_delta, side_of,
+)
+from .tc_pin_planner import DIRECTIONS, PinPlan, _shifted
 
 
 def pin_map(blob):
@@ -58,27 +61,42 @@ def validate_pins(pins, graph=None, *, policy="strict", mode=None):
         raise ValueError("Pin policy must be strict or partial")
     if not isinstance(pins, dict):
         raise ValueError("Expected a JSON object keyed by port name")
-    if mode is not None and mode not in ("fixed", "horizontal"):
-        raise ValueError("Pin mode must be horizontal or fixed")
-    slots = {}
+    if mode is not None and mode not in MODES:
+        raise ValueError(f"Unknown pin mode {mode!r}")
+    slots, groups, normalized = {}, {}, {}
     for name, spec in pins.items():
-        if not isinstance(spec, dict) or spec.keys() - {"mode"} != {"direction", "bits", "slot"}:
-            raise ValueError(f"{name}: expected direction, bits and slot")
-        if spec.get("mode", "horizontal") not in ("horizontal", "fixed"):
-            raise ValueError(f"{name}: pin mode must be horizontal or fixed")
-        slot = spec["slot"]
+        if (not isinstance(spec, dict) or not {"direction", "bits"} <= spec.keys()
+                or spec.keys() - {"direction", "bits", "slot", *OPTIONS}):
+            raise ValueError(f"{name}: expected direction, bits and pin options")
+        if spec.get("mode", "horizontal") not in MODES:
+            raise ValueError(f"{name}: unknown pin mode")
+        if mode is not None:
+            spec = dict(spec, mode=mode)
+        check_options(name, spec, groups)
+        normalized[name] = spec
+        if spec.get("mode") == "auto" and "slot" not in spec:
+            continue
+        slot = spec.get("slot")
         if (not isinstance(slot, list) or len(slot) != 2 or
                 any(type(v) is not int or not LOW <= v * IO_CELL_SIZE <= HIGH for v in slot)):
             raise ValueError(f"{name}: invalid Foundry slot {slot}")
         if tuple(slot) in slots:
             raise ValueError(f"{name} and {slots[tuple(slot)]} share exterior slot {slot}")
         slots[tuple(slot)] = name
-    if mode is not None:
-        pins = {name: dict(spec, mode=mode) for name, spec in pins.items()}
-    # Pins moving together cannot resolve a blockage within their own group.
-    for group in ("fixed", "input", "output"):
-        _open_sides({slot: name for slot, name in slots.items()
-                     if _group(pins[name]) == group})
+    pins = normalized
+    rigid = {}
+    for slot, name in slots.items():
+        spec = pins[name]
+        if spec.get("mode") == "auto":
+            continue
+        key = "fixed" if spec.get("mode") == "fixed" else group_key(name, spec)
+        rigid.setdefault(key, {})[slot] = name
+    for group in rigid.values():
+        access = _open_sides(group)
+        for name, rays in access.items():
+            side = pins[name].get("side")
+            if side and RAYS[side] not in rays:
+                raise ValueError(f"{name}: blocked {side} side within rigid group")
     if graph is not None:
         expected = {n["label"]: (DIRECTIONS[n["kind"]], n["bits"])
                     for n in graph.nodes if n["kind"] in DIRECTIONS}
@@ -101,6 +119,23 @@ def load_pins(path, graph, *, mode=None, policy="strict"):
 
 def verify_slots(blob, requested, canvas):
     """Compare serialized slots with the exact accepted translations."""
+    if extended(requested):
+        actual = pin_map(blob)
+        expected = dict(canvas.get("auto_pins", {}))
+        groups = {}
+        for name, spec in requested.items():
+            if spec.get("mode") != "auto":
+                delta = canvas["pin_deltas"][name]
+                if not legal_delta(spec, delta) or groups.setdefault(group_key(name, spec), delta) != delta:
+                    raise ValueError(f"{name}: invalid group translation")
+                expected[name] = dict(direction=spec["direction"], bits=spec["bits"],
+                                      slot=[a+b for a, b in zip(spec["slot"], delta)])
+            side = side_of(spec)
+            if side and RAYS[side] not in canvas["pin_access"][name]:
+                raise ValueError(f"{name}: blocked {side} side on readback")
+        if actual != expected:
+            raise ValueError("Foundry pin map changed on readback")
+        return
     moves = canvas.get("pin_expansion", {})
     expected = _shifted(requested, moves.get("left", 0), moves.get("right", 0))
     for spec in expected.values():

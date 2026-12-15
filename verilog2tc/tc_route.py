@@ -30,7 +30,7 @@ from .tc_binary import build_custom_component_header, parse_circuit_bytes, seria
 from .tc_channels import route_channels
 from .tc_geometry import MAX_COORD, MIN_COORD, check_geometry, cleanup_wires, footprint
 from .tc_ir import TCNetlist
-from .tc_layout_config import LAYOUT_MODES, LayoutConfig
+from .tc_layout_config import LAYOUT_MODES, LayoutConfig, canonical_layout
 from .tc_layout_metrics import evaluate_layout
 from .tc_pin_planner import movement_key
 from .tc_place import layered_columns, place_compact_grid, refine_columns
@@ -1177,7 +1177,7 @@ def route_and_emit(
     pin_policy: str = "strict",
 ) -> tuple[bytes, dict]:
     """Select a fully connected layout and verify its serialized representation."""
-    if layout not in LAYOUT_MODES:
+    if canonical_layout(layout) not in LAYOUT_MODES:
         raise ValueError(f"Unknown layout: {layout!r}")
     if locked_pins is not None:
         from .tc_pin_map import validate_pins
@@ -1222,7 +1222,7 @@ def route_and_emit(
     if not use_logical_buses:
         recognition.logical_buses.clear()
     elapsed = time.perf_counter()-started
-    plan = search_plan(g, recognition, config, layout, fallback)
+    plan = search_plan(g, recognition, config, layout, fallback, reserve_tracks=reserve_tracks)
     report = {"target": target, "requested": layout, "effort": config.effort, "fallback": fallback,
               "engines": plan.engines, "compare": plan.compare, "reason": plan.reason,
               "features": dict(plan.features or {}), "attempts": []}
@@ -1233,9 +1233,7 @@ def route_and_emit(
     successes = 0
     engine_trials = []
     budget = current_budget(config)
-    if reserve_tracks and layout != "channels":
-        raise ValueError("Track reservation requires channels layout")
-    reserved = reserve_tracks or any(node["kind"] == DECODER_PIN for node in g.nodes)
+    reserved = reserve_tracks or (plan.pcl_columns and any(node["kind"] == DECODER_PIN for node in g.nodes))
     feedback_available = topology_feedback and not reserved
     elastic = any(s.get("mode") != "fixed" for s in (locked_pins or {}).values())
     for engine_index, engine in enumerate(plan.engines):
@@ -1249,7 +1247,8 @@ def route_and_emit(
                         blob, stats = _emit_strategy(
                             g, custom_id, description, verbose, engine, config, trial,
                             nets, recognition, _affinity_level, feedback_available,
-                            reserved=reserved and engine == "channels", interface=interface,
+                            reserved=reserved and engine == "pcl", interface=interface,
+                            pcl_columns=plan.pcl_columns and engine == "pcl",
                             locked_pins=locked_pins, automatic=layout == "auto",
                             allow_global_relayout=fallback == "adaptive",
                         )
@@ -1301,7 +1300,7 @@ def route_and_emit(
             best = rank, engine, blob, stats, trial
         successes += 1
         # Auto can still find an unchanged interface on a later allowed backend.
-        seek_original = layout == "auto" and elastic and "pin_expansion" in best[3]["canvas"]
+        seek_original = layout == "auto" and elastic and best[3]["canvas"]["pin_movement"]["count"] > 0
         if (successes >= plan.compare and not seek_original) or budget.exhausted & {"routing", "placement"}:
             break
     report["budget"] = budget.report()
@@ -1315,7 +1314,7 @@ def route_and_emit(
     _, engine, blob, stats, trial = best
     topology = trial["trace"].get("topology", {})
     scopes = []
-    if (engine != layout if layout != "auto" else "error" in report["attempts"][0]):
+    if (engine != canonical_layout(layout) if layout != "auto" else "error" in report["attempts"][0]):
         scopes.append("engine_switch")
     if topology.get("topology_channel_fallback"):
         scopes.append("global_relayout")
@@ -1342,6 +1341,9 @@ def route_and_emit(
         report["packing"] = trial["packing"]
         report["ignore_component_bodies"] = engine == "pcl-ex"
         report["compaction_order"] = trial["trace"].get("cut_order")
+    if engine == "pcl":
+        report["pcl_strategy"] = ("reserved" if reserved else
+                                  "products" if "pcl" in trial["trace"] else "columns")
     stats["search"] = report
     report["unit_trials"] = trial.get("unit_trials", [])
     report["hierarchy_trials"] = trial.get("hierarchy_trials", [])
@@ -1371,7 +1373,7 @@ def route_and_emit(
 
 def _emit_strategy(g, custom_id, description, verbose, layout, config, requested,
                    nets, recognition, _affinity_level, topology_feedback, *, automatic,
-                   allow_global_relayout, locked_pins=None, interface=None, reserved=False):
+                   allow_global_relayout, locked_pins=None, interface=None, reserved=False, pcl_columns=False):
     from .tc_geometry import layout_footprint
     from .tc_validation import layout_components, physical_components
 
@@ -1462,32 +1464,269 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 tuple(sorted(plan.row_gaps.items())), tuple(repr(guide) for guide in plan.guides
                 if guide["kind"] in {"regional_bands", "routing_skeleton"}))
 
+    def generate_products():
+        from .tc_pcl import plan_products, route_products
+        plan = plan_products(g, nets, recognition)
+        legacy_trunks = dict(plan.trunks)
+        variants = {"fast": 1, "thorough": 8}.get(config.effort, 6)
+        # Inferred read ports feed multiple stages. Give fast mode the
+        # extra tap-order sweep and route their trunks at the last tap.
+        sweep = variants == 1 and any(f["reads"] > 1 for f in g.optimizer_report.get("register_files", ()))
+        for variant in ([1] if sweep else range(variants)):
+            plan.trunks = dict(legacy_trunks)
+            transport_policy = "legacy" if variant < 4 else "cost"
+            begin = time.perf_counter()
+            name = f"pcl-{variant}"
+            try:
+                pos, wires, rotations, trace = route_products(
+                    g, nets, config, plan, variant,
+                    transport_policy=transport_policy,
+                )
+                candidates.append(evaluate(name, pos, wires, {"pcl": trace},
+                                           time.perf_counter() - begin, rotations))
+                plan.connected = True
+            except PhaseTimeout:
+                raise
+            except (AssertionError, RuntimeError, ValueError) as error:
+                rejected.append({"candidate": name, "stage": "pcl", "error": str(error)})
+
+    def generate_columns():
+        begin = time.perf_counter()
+        if reserved:
+            from .tc_channels import route_reserved
+            result = route_reserved(g, config, recognition=recognition)
+            candidates.append(evaluate(
+                "pcl-reserved", result.positions, result.wires,
+                {"schematic": result.trace}, time.perf_counter()-begin,
+            ))
+            return
+        from .tc_channels import column_slots, compact_columns
+        from .tc_layout_invariants import spacing_conflicts
+        from .tc_strategy import structured_columns
+        plans = []
+        hierarchy_cache = None
+        if g.instance_paths:
+            from .tc_hierarchy_regions import (
+                HierarchyLayoutCache, hierarchy_parent_strategies,
+            )
+            hierarchy_cache = HierarchyLayoutCache()
+            plans.extend((
+                ("hierarchical-regions" if strategy == "balanced"
+                 else "hierarchical-connectivity", None)
+                for strategy in hierarchy_parent_strategies(g, config)
+            ))
+        if config.layout.style != "hierarchical" or any(
+                item.kind in {"carry_chain", "register_bank", "repeat"} for item in recognition.structures):
+            width = max(3, min(32, round(math.sqrt(len(g.nodes)) * .86)))
+            if automatic:
+                plans.append(("regional-columns", width))
+                if recognition.regions and config.effort != "fast":
+                    plans.append(("regional-guided", width))
+                if config.effort != "fast":
+                    plans.append(("regional-interface", width))
+                from .tc_region_physical import grid_capacity
+                cols, rows = grid_capacity(config)
+                if width > cols or len(g.nodes) > width * rows:
+                    plans.insert(0, ("regional-fit", max(3, min(cols, math.ceil(len(g.nodes)/rows)+2))))
+                if config.effort == "thorough":
+                    plans.append(("regional-standard", width))
+                    if recognition.regions:
+                        plans.append(("regional-standard-guided", width))
+                    plans.append(("regional-standard-interface", width))
+            plans.append(("balanced-columns", width))
+            if large and config.layout.layout_feedback_iterations > 2:
+                plans.append(("balanced-narrow", max(3, (2 * width) // 3)))
+            if large and config.effort == "thorough":
+                plans.append(("balanced-wide", (4 * width) // 3))
+        plans.extend([("layered", None), ("layered-folded", None)])
+        placement_time = time.perf_counter() - begin
+        seen_hierarchy_plans = {}
+        for name, count in plans:
+            if candidates and config.effort == "fast":
+                break
+            # Avoid building a layered graph for a successful rigid floorplan.
+            if (name.startswith("layered") and count is None and
+                    any(c.trace.get("rigid_regions") or c.trace.get("hierarchy_regions")
+                        for c in candidates)):
+                break
+            begin = time.perf_counter()
+            region = columns = regional = None
+            if name in {"hierarchical-regions", "hierarchical-connectivity"}:
+                from .tc_hierarchy_regions import hierarchy_floorplan
+                try:
+                    region = hierarchy_floorplan(
+                        g, recognition, config,
+                        strategy="connectivity"
+                        if name == "hierarchical-connectivity" else "balanced",
+                        cache=hierarchy_cache,
+                    )
+                except (AssertionError, RuntimeError, ValueError, KeyError) as error:
+                    rejected.append({
+                        "candidate": name, "stage": "hierarchy",
+                        "error": str(error),
+                    })
+                    continue
+                if region is None:
+                    continue
+                parent = next(
+                    (guide for guide in region.guides
+                     if guide["kind"] == "hierarchy_parent"),
+                    {},
+                )
+                plan_signature = plan_key(region)
+                duplicate = plan_signature in seen_hierarchy_plans
+                requested.setdefault("hierarchy_trials", []).append({
+                    "candidate": name,
+                    "strategy": parent.get("strategy"),
+                    "box_count": parent.get("box_count"),
+                    "cache": parent.get("cache", {}),
+                    "duplicate": duplicate,
+                    "duplicate_of": seen_hierarchy_plans.get(plan_signature),
+                })
+                if duplicate:
+                    continue
+                seen_hierarchy_plans[plan_signature] = name
+            elif count:
+                try:
+                    region = structured_columns(g, recognition, config, count)
+                    if name.startswith("regional-"):
+                        from .tc_regions import regional_plan
+                        placement = config.placement
+                        if name.startswith("regional-standard"):
+                            # Retain the standard neighbourhood when expanding a greedy search.
+                            from .tc_config_resolver import ConfigResolver
+                            limit = ConfigResolver.resolve(mode="auto").config.placement.candidate_limit
+                            if placement.candidate_limit <= limit:
+                                continue
+                            placement = replace(placement, candidate_limit=limit)
+                        variant = name.removeprefix("regional-standard-").removeprefix("regional-")
+                        proposal = regional_plan(g, recognition, replace(config, placement=placement),
+                                                 count, region, guided=variant in {"guided", "interface", "fit"})
+                        if proposal is None:
+                            continue
+                        region, regional = proposal
+                        regional["candidate_limit"] = placement.candidate_limit
+                        if variant in {"interface", "fit"}:
+                            from .tc_region_physical import interface_bands
+                            bands = interface_bands(recognition, region.slots)
+                            if not bands and variant == "interface":
+                                continue
+                            regional["interfaces"] = bands
+                            region.guides[-1]["interfaces"] = bands
+                except (AssertionError, RuntimeError) as error:
+                    rejected.append({"candidate": name, "error": str(error)})
+                    continue
+            else:
+                columns = []
+                limit = max(8, math.ceil(math.sqrt(len(g.nodes))))
+                for column in layered_columns(g, nets, config.layout, fold=name == "layered-folded"):
+                    if g.nodes[column[0]]["kind"] in ("cc_input", "cc_output"):
+                        columns.append(column)
+                    else:
+                        columns.extend(column[i:i + limit] for i in range(0, len(column), limit))
+            # Spacing feedback cannot reverse a row or reassemble a split
+            # slice. Reject that variant before spending a routing attempt.
+            if region is None and columns is None:
+                columns = compact_columns(g, count)
+            slots = region.slots if region is not None else column_slots(columns)
+            conflict = next(spacing_conflicts(g, recognition, slots), None)
+            placement_time += time.perf_counter() - begin
+            if conflict:
+                rejected.append({"candidate": name, "stage": "structure_preflight",
+                                 "error": f"Invalid structure geometry: {conflict}"})
+                continue
+            for attempt in range(config.layout.layout_feedback_iterations):
+                trace = {
+                    "rigid_regions": region is not None and not name.startswith("hierarchical-"),
+                    "hierarchy_regions": name.startswith("hierarchical-"),
+                }
+                if regional:
+                    trace["regional"] = regional
+                begin = time.perf_counter()
+                try:
+                    pos, wires = route_channels(
+                        g, count, columns=columns, floorplan=region, config=config, net_info=nets,
+                        feedback=attempt, trace=trace,
+                    )
+                    candidates.append(evaluate(name, pos, wires, trace, time.perf_counter() - begin))
+                    break
+                except (AssertionError, RuntimeError) as error:
+                    action, region = recover(name, attempt, error, region)
+                    if action == "next_plan":
+                        break
+        channel_choices = sorted(
+            (c for c in candidates if "columns" in c.trace), key=lambda c: (c.score, c.name))
+        if channel_choices and config.effort != "fast" and not channel_choices[0].trace.get("rigid_regions"):
+            base = channel_choices[0]
+            columns = refine_columns(g, nets, base.trace["columns"], base.positions, config.layout)
+            if columns:
+                trace = {}
+                begin = time.perf_counter()
+                try:
+                    pos, wires = route_channels(g, columns=columns, config=config, net_info=nets, trace=trace)
+                    local = evaluate(f"{base.name}+swap", pos, wires, trace, time.perf_counter() - begin)
+                    candidates.append(local)
+                    channel_choices = sorted([*channel_choices, local], key=lambda c: (c.score, c.name))
+                except (AssertionError, RuntimeError) as error:
+                    rejected.append({"candidate": f"{base.name}+swap", "error": str(error)})
+        refine = channel_choices[:1 + (config.layout.placement_iterations >= 4)]
+        for candidate in channel_choices:
+            if "regional" in candidate.trace and candidate not in refine:
+                refine.append(candidate)
+        for choice in (refine if config.effort != "fast" else ()):
+            if choice.trace.get("pin_routing") == "maze":
+                continue  # Exterior branches already had a detailed routing pass.
+            begin = time.perf_counter()
+            try:
+                trace = dict(choice.trace)
+                if "regional" in trace:
+                    trace["regional"] = dict(trace["regional"])
+                refined = refine_channel_wires(g, choice.positions, choice.circuit["wires"], nets, config,
+                                               regional=trace.get("regional"))
+                if refined != choice.circuit["wires"]:
+                    if "regional" in trace:
+                        trace["global_routes"] = {
+                            **trace["global_routes"],
+                            **{net: {"shortcut": True} for net in trace["regional"]["channel_shortcuts"]},
+                            **{net: {"local_maze": True} for net in trace["regional"]["maze_accepted"]},
+                        }
+                    candidates.append(evaluate(f"{choice.name}+refine", choice.positions, refined,
+                                               trace, time.perf_counter() - begin))
+            except (AssertionError, RuntimeError) as error:
+                rejected.append({"candidate": f"{choice.name}+refine", "error": str(error),
+                                 "stage": "refinement", "action": "retain_candidate"})
+        requested["placement_seconds"] = placement_time
+        if automatic and candidates and config.effort != "fast" and config.hierarchy.local_fallback:
+            from .tc_region_physical import refine_units
+            base = min(candidates, key=lambda c: (c.score, c.name))
+            if "regional" in base.trace:
+                refine_units(g, recognition, config, base, evaluate, candidates,
+                             requested.setdefault("unit_trials", []))
+
     def generate():
         if layout == "pcl":
-            from .tc_pcl import plan_products, route_products
-            plan = plan_products(g, nets, recognition)
-            legacy_trunks = dict(plan.trunks)
-            variants = {"fast": 1, "thorough": 8}.get(config.effort, 6)
-            # Inferred read ports feed multiple stages. Give fast mode the
-            # extra tap-order sweep and route their trunks at the last tap.
-            sweep = variants == 1 and any(f["reads"] > 1 for f in g.optimizer_report.get("register_files", ()))
-            for variant in ([1] if sweep else range(variants)):
-                plan.trunks = dict(legacy_trunks)
-                transport_policy = "legacy" if variant < 4 else "cost"
-                begin = time.perf_counter()
-                name = f"pcl-{variant}"
+            if reserved:
+                generate_columns()
+                return
+            # Both PCL strategies share one candidate pool and phase budget.
+            # A failed alternative must never discard an already legal placement.
+            methods = [("products", generate_products), ("columns", generate_columns)]
+            if pcl_columns:
+                methods.reverse()
+            compare = automatic and config.effort == "thorough"
+            can_retry = automatic or allow_global_relayout
+            if any(node["kind"] == DECODER_PIN for node in g.nodes):
+                methods = methods[:1]  # Decoder pads need product or reserved ownership.
+            for index, (strategy, generate_candidates) in enumerate(methods):
+                if index and not (compare or (can_retry and not candidates)):
+                    break
                 try:
-                    pos, wires, rotations, trace = route_products(
-                        g, nets, config, plan, variant,
-                        transport_policy=transport_policy,
-                    )
-                    candidates.append(evaluate(name, pos, wires, {"pcl": trace},
-                                               time.perf_counter() - begin, rotations))
-                    plan.connected = True
-                except PhaseTimeout:
-                    raise
+                    generate_candidates()
                 except (AssertionError, RuntimeError, ValueError) as error:
-                    rejected.append({"candidate": name, "stage": "pcl", "error": str(error)})
+                    if not candidates and not (can_retry and index+1 < len(methods)):
+                        raise
+                    rejected.append({"candidate": f"pcl-{strategy}", "stage": "placement",
+                                     "error": str(error)})
             return
         if layout == "topology":
             begin = time.perf_counter()
@@ -1557,216 +1796,6 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             except (AssertionError, RuntimeError) as error:
                 rejected.append({"candidate": "maze", "error": str(error),
                                  "code": failure_code(error, "routing"), "points": getattr(error, "points", ())})
-        if layout == "channels":
-            begin = time.perf_counter()
-            if reserved:
-                from .tc_channels import route_reserved
-                result = route_reserved(g, config, recognition=recognition)
-                candidates.append(evaluate(
-                    "channels-reserved", result.positions, result.wires,
-                    {"schematic": result.trace}, time.perf_counter()-begin,
-                ))
-                return
-            from .tc_channels import column_slots, compact_columns
-            from .tc_layout_invariants import spacing_conflicts
-            from .tc_strategy import structured_columns
-            plans = []
-            hierarchy_cache = None
-            if g.instance_paths:
-                from .tc_hierarchy_regions import (
-                    HierarchyLayoutCache, hierarchy_parent_strategies,
-                )
-                hierarchy_cache = HierarchyLayoutCache()
-                plans.extend((
-                    ("hierarchical-regions" if strategy == "balanced"
-                     else "hierarchical-connectivity", None)
-                    for strategy in hierarchy_parent_strategies(g, config)
-                ))
-            if config.layout.style != "hierarchical" or any(
-                    item.kind in {"carry_chain", "register_bank", "repeat"} for item in recognition.structures):
-                width = max(3, min(32, round(math.sqrt(len(g.nodes)) * .86)))
-                if automatic:
-                    plans.append(("regional-columns", width))
-                    if recognition.regions and config.effort != "fast":
-                        plans.append(("regional-guided", width))
-                    if config.effort != "fast":
-                        plans.append(("regional-interface", width))
-                    from .tc_region_physical import grid_capacity
-                    cols, rows = grid_capacity(config)
-                    if width > cols or len(g.nodes) > width * rows:
-                        plans.insert(0, ("regional-fit", max(3, min(cols, math.ceil(len(g.nodes)/rows)+2))))
-                    if config.effort == "thorough":
-                        plans.append(("regional-standard", width))
-                        if recognition.regions:
-                            plans.append(("regional-standard-guided", width))
-                        plans.append(("regional-standard-interface", width))
-                plans.append(("balanced-columns", width))
-                if large and config.layout.layout_feedback_iterations > 2:
-                    plans.append(("balanced-narrow", max(3, (2 * width) // 3)))
-                if large and config.effort == "thorough":
-                    plans.append(("balanced-wide", (4 * width) // 3))
-            plans.extend([("layered", None), ("layered-folded", None)])
-            placement_time = time.perf_counter() - begin
-            seen_hierarchy_plans = {}
-            for name, count in plans:
-                if candidates and config.effort == "fast":
-                    break
-                # Avoid building a layered graph for a successful rigid floorplan.
-                if (name.startswith("layered") and count is None and
-                        any(c.trace.get("rigid_regions") or c.trace.get("hierarchy_regions")
-                            for c in candidates)):
-                    break
-                begin = time.perf_counter()
-                region = columns = regional = None
-                if name in {"hierarchical-regions", "hierarchical-connectivity"}:
-                    from .tc_hierarchy_regions import hierarchy_floorplan
-                    try:
-                        region = hierarchy_floorplan(
-                            g, recognition, config,
-                            strategy="connectivity"
-                            if name == "hierarchical-connectivity" else "balanced",
-                            cache=hierarchy_cache,
-                        )
-                    except (AssertionError, RuntimeError, ValueError, KeyError) as error:
-                        rejected.append({
-                            "candidate": name, "stage": "hierarchy",
-                            "error": str(error),
-                        })
-                        continue
-                    if region is None:
-                        continue
-                    parent = next(
-                        (guide for guide in region.guides
-                         if guide["kind"] == "hierarchy_parent"),
-                        {},
-                    )
-                    plan_signature = plan_key(region)
-                    duplicate = plan_signature in seen_hierarchy_plans
-                    requested.setdefault("hierarchy_trials", []).append({
-                        "candidate": name,
-                        "strategy": parent.get("strategy"),
-                        "box_count": parent.get("box_count"),
-                        "cache": parent.get("cache", {}),
-                        "duplicate": duplicate,
-                        "duplicate_of": seen_hierarchy_plans.get(plan_signature),
-                    })
-                    if duplicate:
-                        continue
-                    seen_hierarchy_plans[plan_signature] = name
-                elif count:
-                    try:
-                        region = structured_columns(g, recognition, config, count)
-                        if name.startswith("regional-"):
-                            from .tc_regions import regional_plan
-                            placement = config.placement
-                            if name.startswith("regional-standard"):
-                                # Retain the standard neighbourhood when expanding a greedy search.
-                                from .tc_config_resolver import ConfigResolver
-                                limit = ConfigResolver.resolve(mode="auto").config.placement.candidate_limit
-                                if placement.candidate_limit <= limit:
-                                    continue
-                                placement = replace(placement, candidate_limit=limit)
-                            variant = name.removeprefix("regional-standard-").removeprefix("regional-")
-                            proposal = regional_plan(g, recognition, replace(config, placement=placement),
-                                                     count, region, guided=variant in {"guided", "interface", "fit"})
-                            if proposal is None:
-                                continue
-                            region, regional = proposal
-                            regional["candidate_limit"] = placement.candidate_limit
-                            if variant in {"interface", "fit"}:
-                                from .tc_region_physical import interface_bands
-                                bands = interface_bands(recognition, region.slots)
-                                if not bands and variant == "interface":
-                                    continue
-                                regional["interfaces"] = bands
-                                region.guides[-1]["interfaces"] = bands
-                    except (AssertionError, RuntimeError) as error:
-                        rejected.append({"candidate": name, "error": str(error)})
-                        continue
-                else:
-                    columns = []
-                    limit = max(8, math.ceil(math.sqrt(len(g.nodes))))
-                    for column in layered_columns(g, nets, config.layout, fold=name == "layered-folded"):
-                        if g.nodes[column[0]]["kind"] in ("cc_input", "cc_output"):
-                            columns.append(column)
-                        else:
-                            columns.extend(column[i:i + limit] for i in range(0, len(column), limit))
-                # Spacing feedback cannot reverse a row or reassemble a split
-                # slice. Reject that variant before spending a routing attempt.
-                if region is None and columns is None:
-                    columns = compact_columns(g, count)
-                slots = region.slots if region is not None else column_slots(columns)
-                conflict = next(spacing_conflicts(g, recognition, slots), None)
-                placement_time += time.perf_counter() - begin
-                if conflict:
-                    rejected.append({"candidate": name, "stage": "structure_preflight",
-                                     "error": f"Invalid structure geometry: {conflict}"})
-                    continue
-                for attempt in range(config.layout.layout_feedback_iterations):
-                    trace = {
-                        "rigid_regions": region is not None and not name.startswith("hierarchical-"),
-                        "hierarchy_regions": name.startswith("hierarchical-"),
-                    }
-                    if regional:
-                        trace["regional"] = regional
-                    begin = time.perf_counter()
-                    try:
-                        pos, wires = route_channels(
-                            g, count, columns=columns, floorplan=region, config=config, net_info=nets,
-                            feedback=attempt, trace=trace,
-                        )
-                        candidates.append(evaluate(name, pos, wires, trace, time.perf_counter() - begin))
-                        break
-                    except (AssertionError, RuntimeError) as error:
-                        action, region = recover(name, attempt, error, region)
-                        if action == "next_plan":
-                            break
-            channel_choices = sorted(
-                (c for c in candidates if c.name != "maze"), key=lambda c: (c.score, c.name))
-            if channel_choices and config.effort != "fast" and not channel_choices[0].trace.get("rigid_regions"):
-                base = channel_choices[0]
-                columns = refine_columns(g, nets, base.trace["columns"], base.positions, config.layout)
-                if columns:
-                    trace = {}
-                    begin = time.perf_counter()
-                    try:
-                        pos, wires = route_channels(g, columns=columns, config=config, net_info=nets, trace=trace)
-                        local = evaluate(f"{base.name}+swap", pos, wires, trace, time.perf_counter() - begin)
-                        candidates.append(local)
-                        channel_choices = sorted([*channel_choices, local], key=lambda c: (c.score, c.name))
-                    except (AssertionError, RuntimeError) as error:
-                        rejected.append({"candidate": f"{base.name}+swap", "error": str(error)})
-            refine = channel_choices[:1 + (config.layout.placement_iterations >= 4)]
-            for candidate in channel_choices:
-                if "regional" in candidate.trace and candidate not in refine:
-                    refine.append(candidate)
-            for choice in (refine if config.effort != "fast" else ()):
-                begin = time.perf_counter()
-                try:
-                    trace = dict(choice.trace)
-                    if "regional" in trace:
-                        trace["regional"] = dict(trace["regional"])
-                    refined = refine_channel_wires(g, choice.positions, choice.circuit["wires"], nets, config,
-                                                   regional=trace.get("regional"))
-                    if refined != choice.circuit["wires"]:
-                        if "regional" in trace:
-                            trace["global_routes"] = {
-                                **trace["global_routes"],
-                                **{net: {"shortcut": True} for net in trace["regional"]["channel_shortcuts"]},
-                                **{net: {"local_maze": True} for net in trace["regional"]["maze_accepted"]},
-                            }
-                        candidates.append(evaluate(f"{choice.name}+refine", choice.positions, refined,
-                                                   trace, time.perf_counter() - begin))
-                except (AssertionError, RuntimeError) as error:
-                    rejected.append({"candidate": f"{choice.name}+refine", "error": str(error),
-                                     "stage": "refinement", "action": "retain_candidate"})
-            requested["placement_seconds"] = placement_time
-            if automatic and candidates and config.effort != "fast" and config.hierarchy.local_fallback:
-                from .tc_region_physical import refine_units
-                base = min(candidates, key=lambda c: (c.score, c.name))
-                if "regional" in base.trace:
-                    refine_units(g, recognition, config, base, evaluate, candidates,
-                                 requested.setdefault("unit_trials", []))
 
     try:
         generate()
@@ -1871,6 +1900,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 dl, dr = frame.left, frame.right
                 tc_comps, wires, workshop = center(tc_comps, wires, offset=frame.offset)
                 workshop["pin_movement"] = frame.movement
+                if frame.deltas is not None:
+                    workshop["pin_deltas"] = frame.deltas
                 if frame.auto_pins:
                     workshop["auto_pins"] = frame.auto_pins
                 workshop["pin_planning"] = "before_routing"
@@ -1879,9 +1910,6 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             else:
                 tc_comps, wires, workshop = center_candidate(tc_comps, wires)
             blob = serialize_circuit_v16(hdr, tc_comps, wires)
-            if locked_pins is not None:
-                from .tc_pin_map import verify_slots
-                verify_slots(blob, locked_pins, workshop)
             parsed = decode_ram(parse_circuit_bytes(blob, legacy_fallback=False))
             geometry = validate_layout(g, parsed, ignore_bodies=pass_through)
             if target == "foundry":
@@ -1904,6 +1932,9 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             chosen = replace(chosen, trace=deepcopy(chosen.trace))
             translate_guides(chosen.trace, workshop["offset"])
             verified_export = verify_export(chosen, blob, parsed, logical, geometry, workshop)
+            if locked_pins is not None:
+                from .tc_pin_map import verify_slots
+                verify_slots(blob, locked_pins, workshop)
         except (ValueError, AssertionError, RuntimeError) as error:
             rejected.append({"candidate": chosen.name, "stage": "export",
                              "code": failure_code(error, "export"), "error": str(error)})
@@ -1922,7 +1953,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             feedback = {"selected": "stable", "status": "not_triggered",
                         "reason": "fast_auto_no_extra_routing", "candidate_accepted": False,
                         "board_trials": 0, "astar_expansions": 0, "stages": []}
-        elif layout in {"topology", "channels"}:
+        elif layout == "topology" or (layout == "pcl" and "pcl" not in chosen.trace):
             from .tc_adaptive_topology import select_adaptive_board
 
             baseline_cost = verified_export[4]["score"]
