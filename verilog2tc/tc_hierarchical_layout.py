@@ -12,7 +12,7 @@ from .tc_binary import (
 )
 from .tc_architecture import test_device
 from .tc_workshop import center, check_canvas
-from .tc_geometry import Footprint, Point, auxiliary_pins, check_geometry, footprint
+from .tc_geometry import Footprint, Point, auxiliary_pins, check_geometry, external_offset, footprint
 from .tc_layout_config import LayoutConfig
 from .tc_layout_invariants import PORT_KINDS, check_port_boundaries, footprint_bounds, port_order
 from .tc_route import route_and_emit
@@ -41,11 +41,6 @@ class Instance:
     chip: Chip
     proxies: dict[str, str]
     permanent_id: int
-
-
-def external_offset(anchor: Point) -> Point:
-    """Engine instance slots are rounded from Foundry coordinates / 8."""
-    return (anchor[0] + 4) // 8, (anchor[1] + 4) // 8
 
 
 def _rectangle(x, y, left, right, top, bottom):

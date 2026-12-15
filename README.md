@@ -201,14 +201,14 @@ CLI 有两类入口：
 
 ### 工坊外壳引脚默认水平弹性
 
-使用 `--pins` 时，引脚的 Y 坐标固定。每个候选按内部元件和预留通道的范围计算所需宽度。空间足够时保留原列，需要扩张时弹性输入统一向左、弹性输出统一向右移动，同侧弹性引脚保持相对位置。布局器仍可搜索多个候选或重试失败的布线，无需为移动引脚重新综合 Verilog。未指定 `--pins` 时仍由布局算法决定位置。
+使用 `--pins` 时，已定义引脚的 Y 坐标固定。每个布局引擎先尝试保留全部原格位，允许内部电路平移。原位方案失败且搜索预算允许时，才尝试水平扩张。弹性输入统一向左、弹性输出统一向右移动，同侧弹性引脚保持相对位置。比较合法候选时，依次优先减少移动的旧引脚数、单个引脚最大移动格数和总移动格数，再比较原有布局指标。搜索受布局算法和预算限制。未指定 `--pins` 时仍由布局算法决定位置。
 
 | JSON 端口设置 | X 坐标 | Y 坐标 |
 | --- | --- | --- |
 | 省略 `mode` 或设置 `"mode": "horizontal"` | 输入可向左，输出可向右 | 固定 |
 | `"mode": "fixed"` | 固定 | 固定 |
 
-旧 JSON 和直接读取的 `circuit.data` 均默认水平弹性。**移动后可能需要重接上层电路**。若接口必须与旧版本完全一致，在 JSON 中为每个端口设置 `"mode": "fixed"`。也可以只固定一侧，例如下方接口允许 `q` 单独向右扩张。
+旧 JSON 和直接读取的 `circuit.data` 均默认水平弹性。**移动后可能需要重接上层电路**。若接口必须与旧版本完全一致，使用 `--pin-mode fixed` 或在 JSON 中为每个端口设置 `"mode": "fixed"`。也可以只固定一侧，例如下方接口允许 `q` 单独向右扩张。
 
 ```json
 {
@@ -219,11 +219,18 @@ CLI 有两类入口：
 
 扩张时，命令行会显示两侧移动格数。`--debug` 生成的 `layout_metrics.json` 中，`canvas.pin_planning` 为 `before_routing`，发生扩张时 `canvas.pin_expansion` 记录左右移动量。`--export-pins` 保存最终实际格位和显式指定的模式，不改写原定义文件。
 
-如果手上已有接好线的旧版元件，可以直接用它的存档约束新版本。下面的命令同时保存一份可编辑的定义文件。
+### 复用旧接口与新增端口
+
+已有接好线的旧元件时，可以锁定存档里所有引脚，让综合器自动安排新版新增的端口，并导出完整定义。
 
 ```powershell
-py -m verilog2tc examples/multiport_ram.v --pins old/circuit.data --export-pins ram.pins.json -o out/new
+py -m verilog2tc examples/multiport_ram.v --pins old/circuit.data --pin-mode fixed --pin-policy partial --export-pins ram.pins.json -o out/new
 ```
+
+- `--pin-mode fixed` 或 `--pin-mode horizontal` 统一覆盖文件中已定义端口的模式，支持 JSON 和 `circuit.data`。省略时沿用各端口原有设置。
+- `--pin-policy strict` 为默认策略，要求端口完整匹配。`--pin-policy partial` 允许缺少端口，仍拒绝未知名称、方向或位宽不符、重复格位。空 JSON 对象按自动布局处理。
+- 新端口优先使用对应侧靠近中心的空行，列位置由内部电路范围和已有引脚决定。导出的 JSON 保存新端口的实际格位，默认水平弹性。下次若要锁定整套接口，使用新 JSON 和 `--pin-mode fixed`。
+- 在 `--debug` 的 `layout_metrics.json` 中，`canvas.pin_movement` 记录旧引脚移动数量 `count`、最大距离 `maximum` 和总距离 `total`，距离以外壳格为单位。有新增引脚时，`canvas.auto_pins` 记录其定义。
 
 首次生成时可省略 `--pins old/circuit.data`，按本次布局导出。之后把 JSON 和 RTL 一起纳入版本控制，每次编译都传 `--pins`。例如使用仓库内的 [多端口 RAM 引脚定义](examples/multiport_ram.pins.json)。
 
@@ -231,7 +238,7 @@ py -m verilog2tc examples/multiport_ram.v --pins old/circuit.data --export-pins 
 py -m verilog2tc examples/multiport_ram.v -l pcl --pins examples/multiport_ram.pins.json -o out/ram --verify
 ```
 
-每个端口按名称匹配，例如 `"qa": {"direction": "output", "bits": 32, "slot": [5, -1]}`。坐标是相对外壳原点的格位，向右为正 X，向下为正 Y。一个格位对应工坊内 8×8 小格。隐式全局时钟不写入。改端口名、增删端口或改位宽时需要同步修改文件。重复格位、接口不符、无法布通时停止导出，保留原电路。`--export-pins` 只新建 JSON。
+每个端口按名称匹配，例如 `"qa": {"direction": "output", "bits": 32, "slot": [5, -1]}`。坐标是相对外壳原点的格位，向右为正 X，向下为正 Y。一个格位对应工坊内 8×8 小格。隐式全局时钟不写入。改端口名、删除端口或改位宽时需要同步修改文件。新增端口可使用 `--pin-policy partial`。重复格位、接口不符、无法布通时停止导出，保留原电路。`--export-pins` 只新建 JSON。
 
 目前支持扁平工坊导出。使用引脚定义时跳过可能移动端口的末轮拓扑反馈。若所选布局的引脚位置不同，工具会在指定格位内选锚点并重新寻路，必要时平移内部逻辑，面积和线长可能增加。该文件只约束外壳引脚，不保存外观绘制或内部布局。
 

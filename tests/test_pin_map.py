@@ -1,8 +1,11 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from verilog2tc.tc_config_resolver import ConfigResolver
 from verilog2tc.tc_ir import TCNetlist
-from verilog2tc.tc_pin_map import check_pin_access, pin_map, pin_plan, validate_pins
+from verilog2tc.tc_pin_map import check_pin_access, load_pins, pin_map, pin_plan, validate_pins
 from verilog2tc.tc_route import route_and_emit
 
 
@@ -89,6 +92,7 @@ class PinMapTests(unittest.TestCase):
         blob, stats = route_and_emit(graph, layout="pcl", locked_pins=pins, verbose=False)
         actual = pin_map(blob)
         self.assertEqual(stats["canvas"]["pin_expansion"], {"left": 2, "right": 0})
+        self.assertEqual(stats["canvas"]["pin_movement"], dict(count=2, maximum=2, total=4))
         self.assertEqual(actual["data"]["slot"], [-2, 0])
         self.assertEqual(actual["en"]["slot"], [-2, 5])
         self.assertEqual(pins["data"]["slot"], [0, 0])
@@ -153,6 +157,91 @@ class PinMapTests(unittest.TestCase):
         self.assertEqual(calls, ["V0", "route"])
         for name, spec in pin_map(blob).items():
             self.assertEqual(spec["slot"], pins[name]["slot"])
+
+    def test_off_center_interface_stays_put(self):
+        pins = {name: dict(direction="output" if name == "y" else "input", bits=1, slot=slot)
+                for name, slot in zip("aby", [[-10, -1], [-10, 1], [-3, 0]])}
+        for layout in ("pcl", "pcl-ex", "channels", "topology", "maze", "auto"):
+            with self.subTest(layout=layout):
+                blob, stats = route_and_emit(self.graph(), layout=layout, fallback="strict",
+                                             locked_pins=pins, verbose=False)
+                self.assertEqual(pin_map(blob), pins)
+                self.assertNotIn("pin_expansion", stats["canvas"])
+                self.assertEqual(stats["canvas"]["pin_movement"]["count"], 0)
+
+    def test_auto_keeps_searching_after_expanded_candidate(self):
+        g = TCNetlist("chain")
+        a, b = [g.cc_input(1, n) for n in "ab"]
+        for _ in range(6):
+            a = g.and1(a, b)
+        g.cc_output(a, 1, "y")
+        pins = {name: dict(direction="output" if name == "y" else "input", bits=1, slot=slot)
+                for name, slot in zip("aby", [[-1, -1], [-1, 1], [1, 0]])}
+        blob, stats = route_and_emit(g, layout="auto", locked_pins=pins, verbose=False)
+        self.assertEqual(pin_map(blob), pins)
+        self.assertEqual(stats["canvas"]["pin_movement"]["count"], 0)
+
+    def test_partial_keeps_existing_ports_and_places_new_ones(self):
+        pins = {"a": dict(direction="input", bits=1, slot=[-5, 1], mode="fixed")}
+        for layout in ("pcl", "pcl-ex", "channels", "topology", "maze", "auto"):
+            with self.subTest(layout=layout):
+                blob, stats = route_and_emit(self.graph(), layout=layout, fallback="strict",
+                                             locked_pins=pins, pin_policy="partial", verbose=False)
+                actual = pin_map(blob)
+                validate_pins(actual, self.graph())
+                self.assertEqual(actual["a"]["slot"], [-5, 1])
+                self.assertEqual(stats["canvas"]["pin_movement"]["count"], 0)
+                self.assertEqual(set(stats["canvas"]["auto_pins"]), {"b", "y"})
+        self.assertEqual(set(pins), {"a"})
+
+    def test_partial_still_checks_supplied_ports(self):
+        spec = dict(direction="input", bits=1, slot=[-3, 0])
+        for pins in ({"unknown": spec}, {"y": spec}, {"a": dict(spec, bits=8)}):
+            with self.assertRaises(ValueError):
+                validate_pins(pins, self.graph(), policy="partial")
+
+    def test_mode_override_and_partial_export_roundtrip(self):
+        from verilog2tc.cli import main
+        old = TCNetlist("old")
+        old.cc_output(old.cc_input(1, "a"), 1, "y")
+        blob, _ = route_and_emit(old, layout="pcl", verbose=False)
+        graph = self.graph()
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "old.data"
+            source.write_bytes(blob)
+            output = Path(tmp) / "new.json"
+            with self.assertRaisesRegex(ValueError, "missing"):
+                load_pins(source, graph)
+            args = ["new.v", "-o", str(Path(tmp) / "new"), "-l", "pcl", "--quiet",
+                    "--pins", str(source), "--pin-mode", "fixed", "--pin-policy", "partial",
+                    "--export-pins", str(output)]
+            with patch("verilog2tc.cli.run_yosys_to_json", return_value=({}, "new")), \
+                    patch("verilog2tc.cli.map_yosys_to_tc", return_value=(graph, set())):
+                self.assertEqual(main(args), 0)
+            data = json.loads(output.read_text())
+            for name, spec in pin_map(blob).items():
+                self.assertEqual(data[name], dict(spec, mode="fixed"))
+            self.assertNotIn("mode", data["b"])
+            self.assertEqual(load_pins(output, graph), data)
+            self.assertTrue(all(s["mode"] == "horizontal"
+                                for s in load_pins(output, graph, mode="horizontal").values()))
+            self.assertEqual(source.read_bytes(), blob)
+
+    def test_empty_partial_uses_unconstrained_layout(self):
+        blob, stats = route_and_emit(self.graph(), layout="pcl", locked_pins={},
+                                     pin_policy="partial", verbose=False)
+        self.assertEqual(set(pin_map(blob)), set("aby"))
+        self.assertNotIn("pin_expansion", stats["canvas"])
+
+    def test_selection_prefers_less_pin_movement(self):
+        from verilog2tc.tc_route import Candidate, _select_candidates
+        def candidate(area, count, maximum, total):
+            return Candidate("test", {}, {}, dict(area=area, wire_length=area,
+                             pin_movement=dict(count=count, maximum=maximum, total=total)), {}, area)
+        ordered = [candidate(5, 0, 0, 0), candidate(4, 1, 3, 3), candidate(3, 2, 2, 3),
+                   candidate(2, 2, 2, 4), candidate(1, 2, 3, 4)]
+        for layout in ("pcl", "pcl-ex", "channels", "topology"):
+            self.assertEqual(_select_candidates(ordered[::-1], layout), ordered)
 
     def test_invalid_interface(self):
         g = self.graph()

@@ -47,7 +47,11 @@ def compile_verilog_to_tc(
     reserve_tracks: bool = False,
     opt_level: int | str = 2,
     field_decode: bool = False,
+    pin_mode: str | None = None,
+    pin_policy: str = "strict",
 ) -> dict:
+    if not pins and (pin_mode or pin_policy != "strict"):
+        raise ValueError("--pin-mode and --pin-policy require --pins")
     if verbose:
         print(f"[1/4] Yosys word-level elaboration: {', '.join(verilog_files)}")
     yosys_json, top = run_yosys_to_json(verilog_files, top_module=top_module, verbose=verbose)
@@ -74,7 +78,7 @@ def compile_verilog_to_tc(
             raise ValueError("Pin maps require --target foundry")
         if export_pins and (Path(export_pins).suffix.lower() != ".json" or Path(export_pins).exists()):
             raise ValueError("--export-pins requires a new .json file")
-    locked_pins = load_pins(pins, tc_ir) if pins else None
+    locked_pins = load_pins(pins, tc_ir, mode=pin_mode, policy=pin_policy) if pins else None
     diagnostics = None
     debug = None
     if layout_debug or routing_debug or export_svg:
@@ -105,7 +109,7 @@ def compile_verilog_to_tc(
                 verbose=verbose, layout=layout, config=layout_config, debug=trace,
                 topology_feedback=topology_feedback, fallback=fallback, target=target,
                 **({"reserve_tracks": True} if reserve_tracks else {}),
-                **({"locked_pins": locked_pins} if pins else {}),
+                **({"locked_pins": locked_pins, "pin_policy": pin_policy} if pins else {}),
             )
             return blob, stats, trace
 
@@ -249,6 +253,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reserve-tracks", action="store_true",
                     help="Reserve channel tracks for reroute and compact (-l channels --debug)")
     ap.add_argument("--pins", help="Keep Foundry pin rows from JSON or circuit.data, expand outward as needed (mode: fixed locks X too)")
+    ap.add_argument("--pin-mode", choices=("fixed", "horizontal"),
+                    help="Override the mode of all supplied pins, including circuit.data")
+    ap.add_argument("--pin-policy", choices=("strict", "partial"),
+                    help="Require all ports (default: strict) or place missing ports automatically")
     ap.add_argument("--export-pins", help="Save flat Foundry exterior slots to a new JSON file")
     ap.add_argument("--layout-seed", type=int, help="Deterministic seed for stable component IDs")
     ap.add_argument("--layout-debug", action="store_true",
@@ -259,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--debug-dir", help="Directory for requested debug outputs")
     ap.add_argument("-q", "--quiet", action="store_true", help="Reduce log output")
     args = ap.parse_args(argv)
+    if not args.pins and (args.pin_mode or args.pin_policy):
+        ap.error("--pin-mode and --pin-policy require --pins")
     package_hierarchy = args.hierarchy != "flat"
     if args.debug:
         args.layout_debug = args.routing_debug = args.export_svg = True
@@ -298,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             config_metadata=resolved, topology_feedback=topology_feedback, fallback=args.fallback,
             reserve_tracks=args.reserve_tracks, opt_level=args.opt_level, field_decode=args.field_decode,
             target=args.target, pins=args.pins, export_pins=args.export_pins,
+            pin_mode=args.pin_mode, pin_policy=args.pin_policy or "strict",
         )
     except (ValueError, TypeError, AssertionError, RuntimeError, OSError) as error:
         print(f"verilog2tc: {error}", file=sys.stderr)

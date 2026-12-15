@@ -32,6 +32,7 @@ from .tc_geometry import MAX_COORD, MIN_COORD, check_geometry, cleanup_wires, fo
 from .tc_ir import TCNetlist
 from .tc_layout_config import LAYOUT_MODES, LayoutConfig
 from .tc_layout_metrics import evaluate_layout
+from .tc_pin_planner import movement_key
 from .tc_place import layered_columns, place_compact_grid, refine_columns
 from .tc_primitives import DECODER_PIN, DECODER_PINS, GATE_VARIANT_KINDS
 from .tc_semantic_metrics import measure as measure_semantic, semantic_cost
@@ -1095,21 +1096,21 @@ class Candidate:
 
 def _select_candidates(candidates: list[Candidate], layout: str) -> list[Candidate]:
     """Order candidates, with an area guard for semantically close layouts."""
-    def mandatory(candidate):
-        return candidate.metrics.get("mandatory_invariant_failures", 0)
+    def priorities(candidate):
+        return (candidate.metrics.get("mandatory_invariant_failures", 0), *movement_key(candidate.metrics))
 
     if layout == "pcl-ex":
         return sorted(candidates, key=lambda c: (
-            mandatory(c), c.metrics["area"], c.metrics["wire_length"], c.score))
+            priorities(c), c.metrics["area"], c.metrics["wire_length"], c.score))
     if layout == "topology":
         return sorted(candidates, key=lambda candidate: (
-            mandatory(candidate),
+            priorities(candidate),
             0 if candidate.name.startswith("topology-") else 1,
             candidate.score,
             candidate.name,
         ))
     return sorted(candidates, key=lambda candidate: (
-        mandatory(candidate), candidate.score, candidate.name))
+        priorities(candidate), candidate.score, candidate.name))
 
 
 def _physical_routing_report(graph, recognition, board, trace):
@@ -1173,6 +1174,7 @@ def route_and_emit(
     target: str = "foundry",
     locked_pins: dict | None = None,
     reserve_tracks: bool = False,
+    pin_policy: str = "strict",
 ) -> tuple[bytes, dict]:
     """Select a fully connected layout and verify its serialized representation."""
     if layout not in LAYOUT_MODES:
@@ -1181,7 +1183,10 @@ def route_and_emit(
         from .tc_pin_map import validate_pins
         if target != "foundry":
             raise ValueError("Pin maps require a Foundry export")
-        validate_pins(locked_pins, g)
+        validate_pins(locked_pins, g, policy=pin_policy)
+        if not locked_pins:
+            locked_pins = None
+    if locked_pins:
         topology_feedback = False  # The optional whole-board feedback pass may move port rows.
     if topology_feedback is None:
         topology_feedback = layout == "auto"
@@ -1232,19 +1237,28 @@ def route_and_emit(
         raise ValueError("Track reservation requires channels layout")
     reserved = reserve_tracks or any(node["kind"] == DECODER_PIN for node in g.nodes)
     feedback_available = topology_feedback and not reserved
+    elastic = any(s.get("mode") != "fixed" for s in (locked_pins or {}).values())
     for engine_index, engine in enumerate(plan.engines):
         trial = {"recognition_seconds": elapsed}
         begin = time.perf_counter()
         try:
             from .tc_pin_map import pin_planning
-            with budget.activate(), pin_planning(g, locked_pins) as interface:
-                blob, stats = _emit_strategy(
-                    g, custom_id, description, verbose, engine, config, trial,
-                    nets, recognition, _affinity_level, feedback_available,
-                    reserved=reserved and engine == "channels", interface=interface,
-                    locked_pins=locked_pins, automatic=layout == "auto",
-                    allow_global_relayout=fallback == "adaptive",
-                )
+            for preserve in ((True, False) if elastic else (False,)):
+                try:
+                    with budget.activate(), pin_planning(g, locked_pins, preserve=preserve) as interface:
+                        blob, stats = _emit_strategy(
+                            g, custom_id, description, verbose, engine, config, trial,
+                            nets, recognition, _affinity_level, feedback_available,
+                            reserved=reserved and engine == "channels", interface=interface,
+                            locked_pins=locked_pins, automatic=layout == "auto",
+                            allow_global_relayout=fallback == "adaptive",
+                        )
+                    break
+                except (AssertionError, RuntimeError, ValueError) as error:
+                    if not preserve or budget.exhausted & {"routing", "placement"}:
+                        raise
+                    # Retry the same engine with outward expansion, sharing its budget.
+                    trial = {"recognition_seconds": elapsed, "pin_preserve_failure": str(error)}
         except (AssertionError, RuntimeError, ValueError, PhaseTimeout) as error:
             failures = trial.get("rejected") or [{"candidate": engine, "error": str(error),
                                                    "code": failure_code(error, "routing")}]
@@ -1277,6 +1291,8 @@ def route_and_emit(
             if policy["status"] != "not_triggered":
                 feedback_available = False
         rank = quality(stats, config)
+        if locked_pins:
+            rank = (rank[0], *movement_key(stats["layout_metrics"]), *rank[1:])
         report["attempts"].append({"engine": engine, "seconds": time.perf_counter()-begin,
                                    "layout": stats["layout"], "rank": rank,
                                    "canvas": stats["canvas"],
@@ -1284,7 +1300,9 @@ def route_and_emit(
         if best is None or rank < best[0]:
             best = rank, engine, blob, stats, trial
         successes += 1
-        if successes >= plan.compare or budget.exhausted & {"routing", "placement"}:
+        # Auto can still find an unchanged interface on a later allowed backend.
+        seek_original = layout == "auto" and elastic and "pin_expansion" in best[3]["canvas"]
+        if (successes >= plan.compare and not seek_original) or budget.exhausted & {"routing", "placement"}:
             break
     report["budget"] = budget.report()
     if best is None:
@@ -1386,11 +1404,12 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         # Include routing detours and full footprints before route scoring.
         box = bounds(physical["components"], wires, shapes=export_shapes(physical["components"]))
         if interface:
-            (dx, dy), dl, dr = interface.frame(positions)
+            frame = interface.frame(positions)
+            dx, dy = frame.offset
             from .tc_workshop import LOW, HIGH
             if min(box[0]+dx, box[1]+dy) < LOW or max(box[2]+dx, box[3]+dy) > HIGH:
                 raise AssertionError("Constrained layout exceeds Foundry canvas")
-            trace = dict(trace, pin_frame=((dx, dy), dl, dr))
+            trace = dict(trace, pin_frame=frame)
         else:
             center_offset(physical["components"], box, target=target)
         geometry = validate_layout(g, physical, ignore_bodies=pass_through)
@@ -1421,6 +1440,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
         failures = mandatory_failures(check_invariants(g, recognition, positions))
         if failures:
             raise StructureFailure(failures[0])
+        if interface:
+            metrics["pin_movement"] = frame.movement
         metrics["candidate_seconds"] = duration
         metrics["semantic"] = measure_semantic(recognition, board, geometry)
         metrics["mandatory_invariant_failures"] = metrics["semantic"]["mandatory_invariant_failures"]
@@ -1759,7 +1780,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
 
         base = min(candidates, key=lambda candidate: (
             candidate.metrics.get("mandatory_invariant_failures", 0),
-            candidate.score, candidate.name,
+            *movement_key(candidate.metrics), candidate.score, candidate.name,
         ))
         try:
             refined, local_trace = apply_local_portfolio(
@@ -1781,6 +1802,7 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
     requested["candidates"] = [
         {"name": c.name, "score": c.score, "bounds": [c.metrics["width"], c.metrics["height"]],
          "wire_crossings": c.metrics["wire_crossings"], "positions": c.positions,
+         **({"pin_movement": c.metrics["pin_movement"]} if interface else {}),
          **({"regional": c.trace["regional"]} if "regional" in c.trace else {})}
         for c in candidates
     ]
@@ -1845,8 +1867,12 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
             wires = (chosen.circuit["wires"] if chosen.trace.get("shortcuts")
                      else cleanup_wires(chosen.circuit["wires"], pin_points))
             if interface:
-                offset, dl, dr = chosen.trace["pin_frame"]
-                tc_comps, wires, workshop = center(tc_comps, wires, offset=offset)
+                frame = chosen.trace["pin_frame"]
+                dl, dr = frame.left, frame.right
+                tc_comps, wires, workshop = center(tc_comps, wires, offset=frame.offset)
+                workshop["pin_movement"] = frame.movement
+                if frame.auto_pins:
+                    workshop["auto_pins"] = frame.auto_pins
                 workshop["pin_planning"] = "before_routing"
                 if dl or dr:
                     workshop["pin_expansion"] = {"left": dl, "right": dr}
@@ -1992,6 +2018,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
     if target == "architecture":
         requested["interface_board"] = interface_board
     requested["recognition"] = recognition
+    if interface:
+        metrics["pin_movement"] = workshop["pin_movement"]
     metrics.update(target=target, canvas=workshop, width=w_box, height=h_box, area=w_box*h_box)
     if pass_through:
         from .tc_pcl_ex import body_contacts

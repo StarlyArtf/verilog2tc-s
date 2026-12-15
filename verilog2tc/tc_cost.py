@@ -3,6 +3,7 @@ from collections import Counter
 from functools import lru_cache
 
 from .tc_logic import logic_depth
+from .tc_pin_planner import movement_key
 from .tc_player_cost import estimate
 from .tc_primitives import BODY_BOX, EXTRA_KEEPOUT, DECODER_PIN, wire_inputs
 
@@ -96,7 +97,7 @@ def select_layout(graph, route):
         metrics = stats["layout_metrics"]
         physical = dict(area=stats["area"], wire_length=metrics["wire_length"],
                         wire_crossings=metrics["wire_crossings"])
-        key = score(candidate.optimizer_report["cost"], profile, physical)
+        key = movement_key(metrics) + score(candidate.optimizer_report["cost"], profile, physical)
         attempts.append(dict(candidate=tag, score=key, **physical))
         successes.append((key, tag, candidate, blob, stats, debug))
     _, tag, selected, blob, stats, debug = min(successes, key=lambda row: row[0])

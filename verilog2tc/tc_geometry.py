@@ -11,6 +11,11 @@ MIN_COORD, MAX_COORD = -32768, 32767
 IO_CELL_SIZE = 8
 
 
+def external_offset(anchor: Point) -> Point:
+    """Engine instance slots are rounded from Foundry coordinates / 8."""
+    return (anchor[0] + 4) // 8, (anchor[1] + 4) // 8
+
+
 class GeometryError(AssertionError):
     """The board cannot safely be written to a TC v16 file."""
 
