@@ -9,6 +9,8 @@ from .tc_primitives import BODY_BOX, DECODER_PIN, DECODER_PINS, EXTRA_KEEPOUT, P
 Point = tuple[int, int]
 MIN_COORD, MAX_COORD = -32768, 32767
 IO_CELL_SIZE = 8
+PROTECTED_BODIES = frozenset({"cc_input", "cc_output", "custom", "push_button",
+                              "probe_wire_bit", "probe_wire_word"})
 
 
 def external_offset(anchor: Point) -> Point:
@@ -117,15 +119,19 @@ def check_geometry(components: list[dict], wires: list[dict], *,
     body: set[Point] = set()
     pins: set[Point] = set()
     io_cells: set[Point] = set()
+    terminals: set[Point] = set()
     for component, item in zip(components, footprints):
         for point in (*item.body, *item.inputs, *item.outputs):
             check_point(point)
         reserved = (auxiliary_pins(component["kind"], component["pos"], component.get("rot", 0))
-                    if ignore_bodies else item.body)
+                    if ignore_bodies and component["kind"] not in PROTECTED_BODIES else item.body)
         overlap = body.intersection(reserved)
         if overlap:
             raise GeometryError(f"Component footprint/keepout collision at {min(overlap)}")
         body.update(reserved)
+        if component["kind"] in PROTECTED_BODIES:
+            terminals.update(item.inputs)
+            terminals.update(item.outputs)
         if component["kind"] in ("cc_input", "cc_output"):
             x, y = component["pos"]
             cell = x // IO_CELL_SIZE, y // IO_CELL_SIZE
@@ -156,12 +162,15 @@ def check_geometry(components: list[dict], wires: list[dict], *,
     axial_interior = set()
     diagonal_interior = set()
     diagonal_centers = set()
+    pin_rays = defaultdict(set)
     length = bends = 0
     for net_id, net in enumerate(nets):
         directions: dict[Point, set[int]] = {}
         for wire in net["wires"]:
             points = wire["points"]
-            ends = {points[0], points[-1]}
+            for point in points[1:-1]:
+                if point in pins:
+                    raise GeometryError(f"Wire passes a pin at {point} (intermediate vertex)")
             for point in points:
                 if vertices.setdefault(point, net_id) != net_id:
                     raise GeometryError(f"Foreign endpoint or corner contact at {point}")
@@ -184,8 +193,17 @@ def check_geometry(components: list[dict], wires: list[dict], *,
                     p = x + k * dx, y + k * dy
                     if p in body:
                         raise GeometryError(f"Wire enters component footprint at {p}")
-                    if p in pins and p not in ends:
-                        raise GeometryError(f"Wire passes a pin at {p}")
+                    if p in pins:
+                        if 0 < k < steps:
+                            raise GeometryError(f"Wire passes a pin at {p}")
+                        # Splitting a straight run into two wire records must
+                        # not disguise a through-route as two legal endpoints.
+                        ray = (dx, dy) if k == 0 else (-dx, -dy)
+                        if p in terminals and pin_rays[p]:
+                            raise GeometryError(f"Wire uses I/O pin at {p} as a junction")
+                        if (-ray[0], -ray[1]) in pin_rays[p]:
+                            raise GeometryError(f"Wire passes a pin at {p} across two endpoints")
+                        pin_rays[p].add(ray)
                     if diagonal:
                         if p in diagonal_interior or (0 < k < steps and p in diagonal_cells):
                             raise GeometryError(f"Diagonal contact at {p}")

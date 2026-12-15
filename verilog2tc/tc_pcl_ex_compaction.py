@@ -65,15 +65,20 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
     def bind(a, b):
         parent[root(b)] = root(a)
 
+    # A transparent body's origin can coincide with a track or with another
+    # device. Only its electrical pads constrain scanline order.
+    anchors_by_id = {i: (*p, i) if ignore_bodies and graph.nodes[i]["kind"] not in PORT_KINDS
+                     else p for i, p in positions.items()}
     ports = defaultdict(list)
     core = set()
     extents = []
     for node in graph.nodes:
-        anchor = positions[node["id"]]
+        anchor = anchors_by_id[node["id"]]
         kind = node["kind"]
-        shape = footprint(kind, anchor)
-        body = auxiliary_pins(kind, anchor) if ignore_bodies and kind not in PORT_KINDS else shape.body
+        shape = footprint(kind, anchor[:2])
+        body = auxiliary_pins(kind, anchor[:2]) if ignore_bodies and kind not in PORT_KINDS else shape.body
         points = (*body, *shape.inputs, *shape.outputs)
+        root(anchor)
         for p in points:
             bind(anchor, p)
         if kind in PORT_KINDS:
@@ -90,7 +95,7 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
     banks = []
     for region in rigid:
         if ignore_bodies and region.kind == "register_bank" and len(region.nodes) > 1:
-            anchors = [positions[i] for i in region.nodes]
+            anchors = [anchors_by_id[i] for i in region.nodes]
             pitch = anchors[1][axis]-anchors[0][axis]
             if abs(pitch) > 1 and all(p[1-axis] == anchors[0][1-axis] for p in anchors):
                 banks.append((abs(pitch)*(len(anchors)-1), region, abs(pitch),
@@ -100,7 +105,7 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
         if bank is not None and region is bank[1]:
             continue
         for i in region.nodes:
-            bind(positions[region.nodes[0]], positions[i])
+            bind(anchors_by_id[region.nodes[0]], anchors_by_id[i])
 
     vertices = set()
     for wire in wires:
@@ -127,7 +132,8 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
     shift = {}
     edges = defaultdict(dict)
     for p in parent:
-        rows[p[1-axis]].append(p)
+        if len(p) == 2:
+            rows[p[1-axis]].append(p)
         key = root(p)
         shift[key] = min(shift.get(key, p[axis]-lower), p[axis]-lower)
 
@@ -180,7 +186,7 @@ def _slide(graph, recognition, positions, wires, axis, ignore_bodies):
     for wire in wires:
         points = [move(p) for p in wire["points"]]
         result.append({**wire, "points": points, "start": points[0], "end": points[-1]})
-    return {i: move(p) for i, p in positions.items()}, result
+    return {i: move(p) for i, p in anchors_by_id.items()}, result
 
 
 @timed("refinement")
@@ -189,3 +195,56 @@ def compact(graph, recognition, positions, wires, axes, *, ignore_bodies=False):
         checkpoint()
         positions, wires = _slide(graph, recognition, positions, wires, axis, ignore_bodies)
     return positions, wires
+
+
+def repair_cuts(graph, recognition, positions, wires, nets, config, axis, probes):
+    """Free one congested track, maintaining every other net's topology."""
+    from .tc_binary import build_nets
+    from .tc_route import MazeRouter
+
+    # A long perpendicular track can tie together otherwise independent
+    # scanlines. Try releasing it before moving the whole board apart.
+    pads = MazeRouter(graph, positions, config=config, ignore_bodies=True).pin_net
+    groups = {}
+    for net in build_nets(wires):
+        owners = {pads[p] for p in net["endpoints"] if p in pads}
+        if len(owners) != 1:
+            return
+        owner = owners.pop()
+        if owner in groups:
+            return
+        groups[owner] = net["wires"]
+
+    def span(owner):
+        return max(abs(w["start"][1-axis]-w["end"][1-axis]) for w in groups[owner])
+
+    def extent(pos, paths):
+        coords = [p[axis] for p in pos.values()]
+        coords.extend(p[axis] for w in paths for p in w["points"])
+        return max(coords)-min(coords)
+
+    before = extent(positions, wires)
+    for owner in sorted(groups, key=lambda i: (-span(i), i))[:probes]:
+        checkpoint()
+        if span(owner) < 2:
+            break
+        kept = [(k, w) for k in groups if k != owner for w in groups[k]]
+        try:
+            pos, paths = compact(graph, recognition, positions, [w for _, w in kept],
+                                 [axis], ignore_bodies=True)
+            if extent(pos, paths) >= before:
+                continue
+            router = MazeRouter(graph, pos, pad=0, config=config, nets=nets, ignore_bodies=True)
+            for (k, _), wire in zip(kept, paths, strict=True):
+                router._commit_vertices(k, wire["points"])
+            # Keep detours within the new outline and the two port rails.
+            xs, ys = zip(*(list(router.pin_net) + [p for w in paths for p in w["points"]]))
+            router.xmin, router.xmax = min(xs), max(xs)
+            router.ymin, router.ymax = min(ys), max(ys)
+            router.expansion_limit = config.routing.search_budget
+            ok, _ = router.route_all(0, active_nets={owner}, fanout_first=True)
+            if ok:
+                yield owner, pos, paths + router.export_wires((owner,))
+        except (AssertionError, ValueError, RuntimeError):
+            # Discard this isolated trial. The original routing is untouched.
+            continue

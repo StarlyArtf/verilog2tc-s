@@ -95,7 +95,7 @@ def _columns(blocks, height, gap):
 
 
 @timed("placement")
-def _pack(graph, recognition, config, gap, consumer_order=False, height_limit=None):
+def _pack(graph, recognition, config, gap, consumer_order=False, height_limit=None, *, sweeps=0):
     blocks = list(_blocks(graph, recognition, config, gap, consumer_order))
     inputs, outputs = (port_order(graph.nodes, kind) for kind in ("cc_input", "cc_output"))
     port_height = 8*(max(len(inputs), len(outputs))-1)+5
@@ -130,19 +130,43 @@ def _pack(graph, recognition, config, gap, consumer_order=False, height_limit=No
     _, pos, width, height, columns = best
     if interface:
         pos.update({n: (pos[n][0], height//2+y) for n, y in interface.rows.items()})
-    for x, stack in columns.items():
+
+    def place_stack(x, key):
+        stack = columns[x]
         last, h, _ = stack[-1]
         slack = height-last-h
-        def input_row(entry):
-            rows = [pos[p][1] for n in entry[2] for p in wire_inputs(graph.nodes[n]) if p in pos]
-            return sum(rows)/len(rows) if rows else height/2
-
-        # Ordering within the same column has zero area cost.
         y = 0
-        for j, (_, h, offsets) in enumerate(sorted(stack, key=input_row)):
+        for j, (_, h, offsets) in enumerate(sorted(stack, key=key)):
             top = y + slack*(2*j+1)//(2*len(stack))
             pos.update({i: (x+dx, top+dy) for i, (dx, dy) in offsets.items()})
             y += h + gap[1]
+
+    def input_row(entry):
+        rows = [pos[p][1] for n in entry[2] for p in wire_inputs(graph.nodes[n]) if p in pos]
+        return sum(rows)/len(rows) if rows else height/2
+
+    for x in columns:
+        place_stack(x, input_row)
+
+    if sweeps:
+        # Include the consumers of each block, even across feedback edges.
+        # Keep ports fixed and move every rigid block as a unit.
+        links = defaultdict(list)
+        for node in graph.nodes:
+            i = node["id"]
+            for src in wire_inputs(node):
+                links[i].append(src)
+                links[src].append(i)
+
+        def neighbor_row(entry):
+            offsets = entry[2]
+            rows = [pos[p][1] for i in offsets for p in links[i] if p not in offsets]
+            return sum(rows)/len(rows) if rows else pos[next(iter(offsets))][1]
+
+        for step in range(sweeps):
+            checkpoint()
+            for x in sorted(columns, reverse=step % 2 == 0):
+                place_stack(x, neighbor_row)
     require_size((0, 0, width-1, height-1), target=config.canvas_target)
     return pos, width, height
 
@@ -234,8 +258,14 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
     # reduction tree can need more space between successive columns.
     widest = schedule[-1][0]
     schedule = [(gap, True) for gap in retries] + schedule[-2:] + [(widest, True)]
-    trials = [(p, True, True, None) for p in pitches]
-    trials.extend((gap, order, False, None) for gap, order in schedule)
+    trials = [(p, True, True, None, 0) for p in pitches]
+    sweeps = min(4, config.optimization.crossing_sweeps) if config.effort != "fast" else 0
+    for gap, order in schedule:
+        # Retry the last moderate gap with bidirectional ordering before
+        # opening wide channels. Keep the original order as a fallback.
+        if sweeps and order and gap == (4, 3):
+            trials.append((gap, order, False, None, sweeps))
+        trials.append((gap, order, False, None, 0))
     if len(graph.nodes) >= 128:
         # Very wide PCL-ex trials can be area-efficient yet impossible to
         # route. Add controlled heights so the router can use the second
@@ -243,13 +273,13 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
         base_height = max(48, round(sqrt(len(graph.nodes) * 32)))
         for factor in (0.5, 0.75, 1.0, 1.4, 1.9):
             trials.append(((3, 2), True, False,
-                           max(24, round(base_height * factor))))
+                           max(24, round(base_height * factor)), 0))
     from .tc_pin_map import pin_plan
     interface = pin_plan(graph)
     if interface and len(graph.nodes) > 128:
         # Sparse external rows and large cut demand need wider internal lanes.
         spread = min(22, max(6, int(sqrt(len(graph.nodes))*0.9)))
-        trials.insert(0, ((spread, spread), True, False, None))
+        trials.insert(0, ((spread, spread), True, False, None, 0))
 
     def pcl_fallback():
         from .tc_geometry import footprint, auxiliary_pins
@@ -324,7 +354,7 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
         fallback = pcl_fallback()
         if fallback is not None:
             return fallback
-    for gap, consumer_order, pins_only, height_limit in trials:
+    for gap, consumer_order, pins_only, height_limit, sweeps in trials:
         if pins_only:
             pos, width, height = _pack_pins(
                 graph, recognition, config, gap, consumer_order,
@@ -332,7 +362,7 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
         else:
             pos, width, height = _pack(
                 graph, recognition, config, gap, consumer_order,
-                height_limit=height_limit,
+                height_limit=height_limit, sweeps=sweeps,
             )
         if interface:
             interface.place(pos, margin=max(6, gap[0]+4))
@@ -346,12 +376,14 @@ def pack_and_route(graph, recognition, config, nets, attempts, verbose):
                     router.xmax = shape.inputs[0][0]
         margin = min((CANVASES[config.canvas_target][1]-height)//2, 10)
         dense = (gap in gaps and not consumer_order) or (pins_only and gap[0] <= 3)
-        pad = min(margin, 2 if dense else 10)
+        pad = min(margin, 2 if dense or sweeps else 10)
         router.ymin -= pad
         router.ymax += pad
         failed = _sealed(router, live)
         trial = dict(gap=gap, width=width, height=height, sealed=len(failed),
                      order="consumer" if consumer_order else "source")
+        if sweeps:
+            trial["crossing_sweeps"] = sweeps
         if pins_only:
             trial["pin_pitch"] = trial.pop("gap")
         elif height_limit is not None:

@@ -84,8 +84,9 @@ class MazeRouter:
                 self.reserved.setdefault(track.point(i), {})[int(track.vertical)] = net
         self.body: set[tuple[int, int]] = set()
         self.pin_net: dict[tuple[int, int], int] = {}
+        self.io_pins = set()
 
-        from .tc_geometry import auxiliary_pins, layout_footprint
+        from .tc_geometry import PROTECTED_BODIES, auxiliary_pins, layout_footprint
         from .tc_primitives import wire_inputs
 
         self.footprints = {
@@ -94,7 +95,7 @@ class MazeRouter:
         }
         for i, shape in self.footprints.items():
             reserved = (auxiliary_pins(g.nodes[i]["kind"], positions[i], self.rotations.get(i, 0))
-                        if ignore_bodies else shape.body)
+                        if ignore_bodies and g.nodes[i]["kind"] not in PROTECTED_BODIES else shape.body)
             if self.body.intersection(reserved):
                 raise AssertionError("Component footprint collision")
             self.body.update(reserved)
@@ -108,6 +109,8 @@ class MazeRouter:
                 if point in self.body or point in self.pin_net:
                     raise AssertionError(f"Pin conflict at {point}")
                 self.pin_net[point] = source
+                if node["kind"] in PROTECTED_BODIES:
+                    self.io_pins.add(point)
         xs, ys = zip(*(self.body | self.pin_net.keys() | self.reserved.keys()))
 
         self.xmin = max(MIN_COORD, min(xs) - pad)
@@ -194,6 +197,13 @@ class MazeRouter:
             for point in points:
                 table.pop(point, None)
 
+    def _pin_entry_blocked(self, point, vertical):
+        # Branch off the wire, never the I/O device. Other pins must not
+        # extend a stub straight through the terminal.
+        if point in self.io_pins:
+            return point in self.via_occ
+        return point in self.pin_net and point in (self.v_occ if vertical else self.h_occ)
+
     def _quick_path(self, net_id, source, target, *, escape=False, crossing_first=False):
         """Find a legal straight, L or Z connection without expanding a search grid."""
         sx, sy = source
@@ -221,7 +231,10 @@ class MazeRouter:
         blocked_vertices = set()
         for turns in middle:
             vertices = list(dict.fromkeys((source, *turns, target)))
-            if len(vertices) < 2:
+            if (len(vertices) < 2 or vertices[-1] != target
+                    or any(p in self.pin_net for p in vertices[1:-1])
+                    or self._pin_entry_blocked(source, sx == vertices[1][0])
+                    or self._pin_entry_blocked(target, tx == vertices[-2][0])):
                 continue
             if any(a[0] != b[0] and a[1] != b[1] for a, b in zip(vertices, vertices[1:])):
                 continue
@@ -338,6 +351,9 @@ class MazeRouter:
                     self.failure_cells.setdefault(net_id, set()).add((x, y))
                     continue
                 is_dst = nx == tx and ny == ty
+                if ((heading == -1 and self._pin_entry_blocked((x, y), no))
+                        or (is_dst and self._pin_entry_blocked(target, no))):
+                    continue
                 if not self._can_use_cell(nx, ny, no, net_id, is_via=is_dst):
                     self.failure_cells.setdefault(net_id, set()).add((nx, ny))
                     continue
@@ -408,7 +424,7 @@ class MazeRouter:
             start, end = track.start, track.end
 
         trunk = [track.point(start), track.point(end)]
-        if not self._can_commit(net_id, trunk):
+        if any(p in self.pin_net for p in trunk) or not self._can_commit(net_id, trunk):
             self.trunk_access_failures += 1
             return False
         self._commit_vertices(net_id, trunk)
@@ -1063,7 +1079,7 @@ def _route_vertical_trunk(router: MazeRouter, net: int, source, targets) -> None
     targets = sorted(targets, key=lambda p: p[1])
     for x in range(targets[0][0] - 1, targets[0][0] - 9, -1):
         taps = [(x, y) for _, y in targets]
-        if not all(router._can_use_cell(*p, 1, net, is_via=True) for p in taps):
+        if any(p in router.pin_net or not router._can_use_cell(*p, 1, net, is_via=True) for p in taps):
             continue
         tap_set = set(taps)
         if any(not router._can_use_cell(*p, 1, net) for p in router._walk(taps[0], taps[-1])
@@ -1464,6 +1480,27 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 tuple(sorted(plan.row_gaps.items())), tuple(repr(guide) for guide in plan.guides
                 if guide["kind"] in {"regional_bands", "routing_skeleton"}))
 
+    @timed("refinement")
+    def refine_pcl_ex(current, attempts, cuts):
+        from .tc_pcl_ex_compaction import repair_cuts
+        probes = 12 if config.effort == "normal" else 24
+        begin = time.perf_counter()
+        for axis in (0, 1):
+            for owner, pos, paths in repair_cuts(
+                g, recognition, current.positions, current.circuit["wires"],
+                nets, config, axis, probes,
+            ):
+                try:
+                    trial = evaluate(layout, pos, paths, {"packing": attempts, "rerouted": owner},
+                                     time.perf_counter() - begin)
+                except (ValueError, AssertionError, RuntimeError):
+                    continue
+                if trial.metrics["area"] < current.metrics["area"]:
+                    cuts.append({"order": "xy"[axis], "rerouted": owner,
+                                 "before": current.metrics["area"], "after": trial.metrics["area"]})
+                    return trial
+        return None
+
     def generate_products():
         from .tc_pcl import plan_products, route_products
         plan = plan_products(g, nets, recognition)
@@ -1788,6 +1825,13 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 entry["after"] = trial.metrics["area"]
                 if trial.metrics["area"] < base.metrics["area"]:
                     candidates.append(trial)
+            if config.effort != "fast" and not interface:
+                for _ in range(config.optimization.local_refinement_iterations):
+                    current = _select_candidates(candidates, layout)[0]
+                    improved = refine_pcl_ex(current, attempts, cuts)
+                    if improved is None:
+                        break
+                    candidates.append(improved)
         if layout == "maze":
             begin = time.perf_counter()
             try:

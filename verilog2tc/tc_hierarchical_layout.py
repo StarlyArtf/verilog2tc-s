@@ -12,7 +12,7 @@ from .tc_binary import (
 )
 from .tc_architecture import test_device
 from .tc_workshop import center, check_canvas
-from .tc_geometry import Footprint, Point, auxiliary_pins, check_geometry, external_offset, footprint
+from .tc_geometry import PROTECTED_BODIES, Footprint, Point, auxiliary_pins, check_geometry, external_offset, footprint
 from .tc_layout_config import LayoutConfig
 from .tc_layout_invariants import PORT_KINDS, check_port_boundaries, footprint_bounds, port_order
 from .tc_route import route_and_emit
@@ -70,9 +70,8 @@ def _routing_shapes(components, shapes, pass_through):
     """Retain custom outlines, public ports, and electrical keepouts in PCL-ex."""
     if not pass_through:
         return shapes
-    protected = {*PORT_KINDS, "custom", "push_button", "probe_wire_bit", "probe_wire_word"}
     return [
-        shape if component["kind"] in protected else replace(
+        shape if component["kind"] in PROTECTED_BODIES else replace(
             shape, body=auxiliary_pins(component["kind"], component["pos"], component["rot"]),
         )
         for component, shape in zip(components, shapes, strict=True)
