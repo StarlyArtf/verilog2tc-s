@@ -9,6 +9,23 @@ py -m verilog2tc sim-report out/decoder-ab
 
 `--optimizer` 可省略。提供目录时记录 `compile.dll`、`opt.ini` 的 SHA-256 及 core、opt 设置，供核对实际运行环境。它无法证明游戏装载的 DLL 版本。`--pins old/circuit.data` 会锁定工坊元件的接口。也可以指定 `--target architecture` 生成架构板。
 
+## RV32I 完成电路实测
+
+2026-12-16 用 `examples/rv32i.v` 与 `examples/rv32i_system.v` 生成了四组完整的 Architecture 电路，并在游戏内分别运行。使用的是 `-l topology`；当前 PCL 无法为这套约 360 个元件的系统找到完整合法布线。RTL 的未初始化 `pc` 在 Icarus 首拍为 X，而 TC 状态从零开始，因此这些变体没有附加 `--verify`。
+
+| 综合模式 | 游戏内中位数 | FDP 选中项 | STV/GSA | LCM 各轮 sunk 合计 |
+|---|---:|---|---:|---:|
+| O2 | 46.0 MHz | `*11-11-4631` | 3 / 10 | 380 |
+| O2-field | 101.5 MHz | `*8-8-3144` | 5 / 15 | 516 |
+| Ofast | 99.0 MHz | `*8-8-3120` | 5 / 15 | 483 |
+| Ofast-field | 100.0 MHz | `*8-8-3144` | 5 / 15 | 516 |
+
+- 每个版本取游戏界面显示的四次整数 MHz：O2 `[47,46,46,46]`、O2-field `[102,101,101,102]`、Ofast `[99,100,99,98]`、Ofast-field `[98,100,100,101]`。样本从游戏运行后的界面直接读取；这组数据只有一个工作负载且没有交替采样，几个 MHz 内的名次不应视为稳定差异。
+- 游戏目录中实际生效的 `compile.dll` SHA-256 为 `550cbd68ff1c62da68f0d09fdab0a39a4fa8eeb7265435cf4c059073e6367481`，与反编译版本一致。四次编译日志均为 `gate use=ours reason=ok` 并进入 `lazy stage=exec`。
+- 生成目录为 `out/rv32i-real-bench-topo-1216b`。其中保存的 `hook.log` 对应独立运行编号 O2 `006`、Ofast `011`、O2-field `014`、Ofast-field `017`；`sim-report` 可解析并关联四者。测试存档以 `v2tc-bench-*` 名称保留在 Architecture 目录，没有覆盖原有存档。
+
+这组数据说明当前静态代理还有明显校准空间：O2 与 Ofast 的 LLVM 代理工作量同为 327，但实机相差约 2.15 倍；字段模式代理工作量为 333，实际却与 Ofast 同在约 100 MHz。另一个结论是，优化器会在未指定 `--field-decode` 的 Ofast 电路上自行生成字段分派，所以不能把命令行开关直接等同于实际 FDP 命中。后续策略选择应使用这里保存的独立运行编号和真实 MHz 校准，而不能只按静态工作量排序。
+
 ## 操作步骤
 
 1. 在新目录生成 O2、O2-field、Ofast、Ofast-field 四个子目录。后缀 field 表示使用 `--field-decode`。各子目录中的 `circuit.data` 是备选版本。查看 `variants.json` 的 `same_pins`，引脚不一致时请先指定同一套固定引脚重新生成。完全相同的存档只在测量模板中出现一次。
@@ -46,6 +63,22 @@ py -m verilog2tc sim-compare tests/fixtures/lcm/ConditionalALU.v -t ConditionalA
 - `lcm_bypass_*` 将运算输入端的选择移到结果端。至少一侧必须能化成常量或已有信号。乘加链可分多轮移动。仅供除法和取余使用的共享除数也可处理，例如 `a / (en ? b : 1)` 可化为 `en ? a / b : a`。沿用 TC 无符号除零得全 1、模零得原被除数的语义，不能把 `0 / b` 无条件改为 0。
 
 规则作用于已映射的 TC 基元。分块保护范围、显式开关及存储操作限制了可改写位置。实际下沉需用相同 DLL 与程序运行后核对日志和 MHz。
+
+## 寄存器与计数器生成
+
+`-Ofast` 在组合逻辑搜索之后，还会分别尝试三类状态改写。每个候选都会重新估算成本和 LCM/FDP 指标，只有严格改善评分且不降低字段模式基线时才会替换当前网表。
+
+- `pack` 合并具有相同写使能、只通过同一拼接结果被读取的相邻寄存器。原寄存器仍有其他消费者、存在状态反馈、跨模块实例或超过 64 位物理字宽时不会合并。
+- `enable` 去掉重复的保持选择。例如 `D = sel ? q : a` 可把写使能改为 `WE & ~sel` 并直接写 `a`；选择信号已经等于写使能时则直接写选中数据。原生计数器不会套用寄存器的保持规则，因为其覆盖未使能时会递增。
+- `counter` 把只供自身写回使用的 `q <= q + 1` 改成原生 TC 计数器。使能有效时递增，停顿时覆盖回旧值，因此保留逐周期行为；递增结果还有其他消费者时不会转换。
+
+这些改写针对游戏编译器中的状态局部化和每拍访存形状，减少不同的状态槽及保持 MUX。当前收益仍是网表级结果：LLVM 代理可能无法区分打包前后的访存，所以 `-Ofast` 只在代理工作相同时继续用结构成本打破平局。请用固定引脚的 `sim-compare` 电路在相同 DLL、程序和输入下确认日志命中及实际 MHz。
+
+仓库内的状态样例可这样生成和验证：
+
+```powershell
+py -m verilog2tc sim-compare tests/fixtures/state_pack.v -t state_pack -o out/state --verify -n 512 --optimizer 优化器
+```
 
 ## 字段译码与条件下沉联合搜索
 

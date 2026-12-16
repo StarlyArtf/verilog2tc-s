@@ -9,6 +9,7 @@ from .tc_boolean import BooleanPass
 from .tc_control import ControlPass
 from .tc_lcm import branch_mux, mask_mux, shared_divisors
 from .tc_logic import LogicTrees, known_bits, logic_depth, simplify_known
+from .tc_state import rewrite_state
 from .tc_regfile import infer_register_files
 from .tc_wide import PHYSICAL_WORD_WIDTH as WORD
 
@@ -205,6 +206,8 @@ class TCOptimizer:
                 merged = explore("dispatch", seed)
                 if merged is not seed:
                     explore("branch", merged, 3, after="dispatch")
+            for strategy in ("enable", "pack", "counter"):
+                explore(strategy, graph)
         info = dict(profile=self.profile, baseline=original, trials=trials,
                     metrics=winner, **stats)
         if graph is not baseline:
@@ -216,6 +219,8 @@ class TCOptimizer:
         return graph
 
     def _round(self, g, *, balance=False, boolean=False, search=None, strategy=None):
+        if strategy in ("enable", "pack", "counter"):
+            return rewrite_state(g, strategy, search)
         uses = Counter(src for node in g.nodes for src in node["inputs"])
         aliases = {}
         # Only nodes interned by TCNetlist._comb are pure. Registers, RAM,
