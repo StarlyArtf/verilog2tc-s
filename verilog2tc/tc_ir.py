@@ -60,6 +60,7 @@ class TCNetlist:
         self.name = name
         self.nodes: list[dict] = []
         self.optimizer_report = {}
+        self.broadcast_masks: set[int] = set()
         self.signal_bits: dict[int, tuple[tuple[str, int, int], ...]] = {}
         self.instance_paths: dict[int, tuple[str, ...]] = {}
         self.provenance: dict[int, dict] = {}
@@ -307,11 +308,19 @@ class TCNetlist:
             return self.or1(self.and1(self.not1(sel), in0), self.and1(sel, in1))
         return self._comb("mux_word", bits, [sel, in0, in1], out_bits=bits)
 
-    def switch(self, en: int, data: int, bits: int | None = None) -> int:
+    def switch(self, en: int, data: int, bits: int | None = None, *, repeated_bit=False) -> int:
         if bits is None:
             bits = self.out_width(data)
         kind = "switch_bit" if bits == 1 else "switch_word"
-        return self._comb(kind, bits, [en, data], out_bits=bits)
+        # A synthetic bit broadcast can be used as a numeric mask. Never
+        # tag a switch that was also requested for electrical use via CSE.
+        start = len(self.nodes)
+        result = self._comb(kind, bits, [en, data], out_bits=bits)
+        if repeated_bit and result == start:
+            self.broadcast_masks.add(result)
+        elif not repeated_bit:
+            self.broadcast_masks.discard(result)
+        return result
 
     # ---------------- Arithmetic & Compare ----------------
     def add(self, a: int, b: int, bits: int) -> int:
@@ -503,6 +512,7 @@ class TCNetlist:
                 old_to_new[old] = old_to_new[new]
         for nn in new_g.nodes:
             nn["inputs"] = [old_to_new[s] for s in nn["inputs"]]
+        new_g.broadcast_masks = {old_to_new[i] for i in self.broadcast_masks if i in old_to_new}
         new_g.signal_bits = {old_to_new[n]: bits for n, bits in self.signal_bits.items() if n in old_to_new}
         new_g.instance_paths = {old_to_new[n]: path for n, path in self.instance_paths.items() if n in old_to_new}
         new_g.provenance = {old_to_new[n]: info for n, info in self.provenance.items() if n in old_to_new}

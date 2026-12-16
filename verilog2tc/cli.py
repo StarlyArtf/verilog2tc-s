@@ -50,6 +50,7 @@ def compile_verilog_to_tc(
     field_decode: bool = False,
     pin_mode: str | None = None,
     pin_policy: str = "strict",
+    measure_player: bool = False,
 ) -> dict:
     if not pins and (pin_mode or pin_policy != "strict"):
         raise ValueError("--pin-mode and --pin-policy require --pins")
@@ -116,7 +117,7 @@ def compile_verilog_to_tc(
 
         tc_ir, blob, stats, debug = select_layout(tc_ir, route)
         cost = tc_ir.optimizer_report.get("cost", {})
-        if debug is not None and cost and "player" not in cost:
+        if (measure_player or debug is not None) and cost and "player" not in cost:
             from .tc_player_cost import estimate
             cost["player"] = estimate(tc_ir)
         if verbose and "player" in cost:
@@ -126,6 +127,14 @@ def compile_verilog_to_tc(
                       f"{model['before']} -> {model['after']} IR instructions, work={model['work']}")
             else:
                 print(f"      Structural cost only ({model['reason']})")
+            if "fdp" in model:
+                fdp = model["fdp"]
+                print(f"      FDP estimate: cases={fdp['cases']}, controls={fdp['controls']}, "
+                      f"score={fdp['score']}, linked_work={fdp['linked_work']}")
+            if "lcm" in model:
+                lcm = model["lcm"]
+                print(f"      LCM estimate: branches={lcm['branches']}, "
+                      f"candidates={lcm['candidates']}, work={lcm['work']}")
         if verbose and "layouts" in tc_ir.optimizer_report:
             print(f"      Cost selection: {tc_ir.optimizer_report['selected']} "
                   f"({tc_ir.optimizer_report['search']['profile']}, {len(tc_ir.nodes)} nodes)")
@@ -205,6 +214,9 @@ def compile_verilog_to_tc(
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("sim-compare", "sim-report"):
+        from .sim_compare import main as sim_main
+        return sim_main(argv[0], argv[1:])
     if argv and argv[0] == "reroute":
         from .structured_routing import main as reroute
         reroute(argv[1:], prog="verilog2tc reroute")
@@ -221,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="verilog2tc",
         description="Compile Verilog RTL into Turing Complete v16 components or architecture boards (circuit.data).",
-        epilog="Other commands: reroute --help, compact --help, compact-topology --help.",
+        epilog="Other commands: sim-compare, sim-report, reroute --help, compact --help, compact-topology --help.",
     )
     ap.add_argument("verilog", nargs="+", help="Input Verilog (.v/.sv) file(s)")
     ap.add_argument("-t", "--top", default=None, help="Top module name (default: auto-detect)")
@@ -249,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--target", choices=("foundry", "architecture"), default="foundry",
                     help="Export a placeable component (default) or standalone architecture board")
     ap.add_argument("--field-decode", action="store_true",
-                    help="Share decoder comparisons and apply proven validity flags to controls and table indices")
+                    help="Share decoder comparisons and validity flags. With -Ofast, jointly optimize FDP and LCM")
     ap.add_argument("--hierarchy", choices=("flat", "preserve", "auto"), default="flat",
                     help="Flatten RTL (default), preserve RTL instances, or package automatic partitions")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")

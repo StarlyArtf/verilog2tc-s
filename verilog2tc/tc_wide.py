@@ -142,7 +142,8 @@ def materialize_range(
             if segment.width == 1:
                 parts.append(bit)
             else:
-                parts.append(graph.switch(bit, graph.const((1 << segment.width) - 1, segment.width)))
+                ones = graph.const((1 << segment.width) - 1, segment.width)
+                parts.append(graph.switch(bit, ones, repeated_bit=True))
         elif segment.offset == 0 and graph.out_width(segment.signal) == segment.width:
             parts.append(segment.signal)
         else:

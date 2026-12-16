@@ -2,6 +2,8 @@
 from collections import Counter
 from functools import reduce
 
+from .tc_dispatch import estimate_fdp
+from .tc_lcm import estimate_lcm
 from .tc_primitives import DECODER_PIN, DECODER_PINS, SEQ_KINDS, live_inputs
 
 PROFILE = "tc-toolkit-20261213"
@@ -138,10 +140,13 @@ def _sinkable(instructions, rounds=5, minimum=5):
 
 def estimate(graph):
     """Run LLVM's O2 module pipeline on a proxy tick, without executing it."""
+    arm_work = Counter()
+    lcm = estimate_lcm(graph, arm_work=arm_work)
+    fdp = estimate_fdp(graph, arm_work)
     try:
         from llvmlite import binding as llvm, ir
     except (ImportError, OSError):
-        return dict(profile=PROFILE, backend="structural", reason="llvmlite unavailable")
+        return dict(profile=PROFILE, backend="structural", lcm=lcm, fdp=fdp, reason="llvmlite unavailable")
     llvm.initialize_native_target()
     llvm.initialize_native_asmprinter()
     target = llvm.Target.from_default_triple()
@@ -161,7 +166,7 @@ def estimate(graph):
             passes.run(module, builder)
         body = instructions()
         after = Counter(i.opcode for i in body)
-        return dict(profile=PROFILE, backend="llvm-o2", llvm=".".join(map(str, llvm.llvm_version_info)),
+        return dict(profile=PROFILE, backend="llvm-o2", lcm=lcm, fdp=fdp, llvm=".".join(map(str, llvm.llvm_version_info)),
                     target=module.triple, before=before, after=len(body), sinkable=_sinkable(body),
                     opcodes=dict(sorted(after.items())),
                     work=sum(WEIGHTS.get(op, 1)*n for op, n in after.items()))

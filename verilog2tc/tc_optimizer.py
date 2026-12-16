@@ -3,19 +3,22 @@ from collections import Counter
 from dataclasses import replace
 
 from .tc_cost import PROFILES, measure, parse_level, score
+from .tc_dispatch import DispatchPass
 from .tc_egraph import SearchPass
 from .tc_boolean import BooleanPass
 from .tc_control import ControlPass
+from .tc_lcm import branch_mux, mask_mux, shared_divisors
 from .tc_logic import LogicTrees, known_bits, logic_depth, simplify_known
 from .tc_regfile import infer_register_files
 from .tc_wide import PHYSICAL_WORD_WIDTH as WORD
 
 
 class TCOptimizer:
-    def __init__(self, level=2):
+    def __init__(self, level=2, *, field_decode=False):
         self.requested = parse_level(level)
         self.profile = PROFILES.get(self.requested)
         self.level = 2 if self.profile else self.requested
+        self.joint = self.profile == "simulation" and field_decode
         self.counts = Counter()
         self.selects = {}
 
@@ -140,10 +143,16 @@ class TCOptimizer:
         graph.optimizer_report = dict(level=self.level, rounds=passes, rewrites=dict(self.counts),
                                       depth_before=depth, depth_final=logic_depth(graph), register_files=files,
                                       after_lowering=before, final=len(graph.nodes))
-        graph.optimizer_report["cost"] = measure(graph, player=self.profile == "simulation")
+        graph.optimizer_report["cost"] = self._measure(graph)
         if self.profile:
             graph = self._search(graph)
         return graph
+
+    def _measure(self, graph):
+        metrics = measure(graph, player=self.profile == "simulation")
+        if self.joint:
+            metrics["joint"] = True
+        return metrics
 
     def _search(self, baseline):
         graph = baseline
@@ -156,21 +165,46 @@ class TCOptimizer:
             # Different local extraction objectives can expose cheaper LLVM folds.
             profiles.extend(("balanced", "size"))
         winner = original
-        for strategy in profiles:
-            current = baseline
+        floor = original["player"]["fdp"]["score"] if self.joint else 0
+
+        def explore(strategy, current, rounds=1, *, after=None):
+            nonlocal graph, best, winner
             previous = score(original, self.profile)
-            for _ in range(3):
+            for _ in range(rounds):
                 candidate, changed = self._round(current.prune_unused(), search=stats, strategy=strategy)
                 if not changed:
                     break
-                metrics = measure(candidate, player=self.profile == "simulation")
+                metrics = self._measure(candidate)
                 key = score(metrics, self.profile)
-                trials.append(dict(strategy=strategy, metrics=metrics, score=key, accepted=key < best))
-                if key < best:
+                lost_field = self.joint and metrics["player"]["fdp"]["score"] < floor
+                accepted = not lost_field and key < best
+                trial = dict(strategy=strategy, metrics=metrics, score=key, accepted=accepted)
+                if after:
+                    trial["after"] = after
+                if lost_field:
+                    trial["rejected"] = "field_regression"
+                trials.append(trial)
+                if accepted:
                     graph, best, winner = candidate, key, metrics
-                if key >= previous:
+                current = candidate
+                # A lifted MUX may expose another identity one ALU stage later.
+                if key >= previous and strategy != "branch":
                     break
-                current, previous = candidate, key
+                previous = key
+            return current
+
+        for strategy in profiles:
+            explore(strategy, baseline, 3)
+        if self.profile == "simulation":
+            explore("lcm", baseline)
+            seed = graph
+            explore("branch", seed, 3)
+            if self.joint and (floor or winner["player"]["fdp"]["score"]):
+                # Generic lifting can hide the OR of gated values. Keep its
+                # input as a separate starting point for field dispatch.
+                merged = explore("dispatch", seed)
+                if merged is not seed:
+                    explore("branch", merged, 3, after="dispatch")
         info = dict(profile=self.profile, baseline=original, trials=trials,
                     metrics=winner, **stats)
         if graph is not baseline:
@@ -198,7 +232,11 @@ class TCOptimizer:
         control = ControlPass(g, topo, pure, grouped, uses, self.counts, facts) if facts else None
         trees = LogicTrees(g, pure, grouped, uses, self.counts) if balance else None
         logic = BooleanPass(g, pure, grouped, uses, self.counts) if boolean else None
-        explorer = SearchPass(g, pure, grouped, uses, strategy, search) if search is not None else None
+        dispatch = DispatchPass(g, topo, pure, grouped, uses) if strategy == "dispatch" else None
+        divisors = shared_divisors(g, uses, grouped, pure) if strategy == "branch" else None
+        masks = {} if strategy == "lcm" else None
+        explorer = (SearchPass(g, pure, grouped, uses, strategy, search)
+                    if search is not None and strategy not in ("lcm", "branch", "dispatch") else None)
         for i in topo:
             if i not in pure:
                 if trees:
@@ -207,10 +245,23 @@ class TCOptimizer:
             n = g.nodes[i]
             args = [aliases.get(src, src) for src in n["inputs"]]
             start = len(g.nodes)
-            protected = i in grouped or any(g.nodes[src]["kind"].startswith("switch_") for src in args)
+            protected = i in grouped or any(
+                g.nodes[src]["kind"].startswith("switch_") and not (
+                    masks is not None and n["kind"] == "and_word" and src in masks)
+                for src in args)
             out = None
             if not protected:
-                if explorer:
+                if masks is not None:
+                    out = mask_mux(g, i, args, masks, grouped)
+                    if out is not None and out != i:
+                        search["mask_to_mux"] += 1
+                elif dispatch:
+                    out = dispatch.rewrite(i)
+                    if out is not None:
+                        search["dispatch_merge"] += 1
+                elif strategy == "branch":
+                    out = branch_mux(g, i, args, uses, grouped, pure, search, divisors)
+                elif explorer:
                     out = explorer.rewrite(i, args, aliases)
                 elif logic:
                     out = logic.rewrite(i, args, aliases)

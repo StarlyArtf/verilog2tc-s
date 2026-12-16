@@ -96,6 +96,8 @@ py -m verilog2tc Decoder.sv ImmGen.sv -t Decoder --field-decode -l pcl --effort 
 
 启用 `--field-decode` 后，直接判等和或归约复用同一组比较结果。对于 2～8 位控制输出和按字对齐的动态查表索引，综合器仅在能证明指令无效时原值必为零的情况下，才接入公共有效信号。查表前会检查依赖，避免引入组合环路。
 
+组合使用 `-Ofast --field-decode` 可开启 [FDP 和 LCM 联合搜索](docs/simulation-comparison.md#字段译码与条件下沉联合搜索)。综合器会检查候选网表保留的字段比较，尝试将同一字段控制的互斥输出合并为 MUX 链。单独使用 `-Ofast` 仍按原仿真策略选择。
+
 FDP 在 LLVM O2 之后运行。仿真日志中 `fdp mode=field cand=*` 后的三个数字依次为分支数、控制比较数和复制指令数。实际速度需用相同 CPU、程序和插件设置测量。
 
 每个局部 E-Graph 以共享信号、已识别的结构组、时序元件和特殊开关为边界。搜索最多向上展开 4 层、12 个运算节点，每个局部图最多 96 个表达式节点、3 轮扩展。使用结合律、分配律及其逆变换、德摩根律、共同选择器和复合门等规则产生等价实现。每轮提取后裁剪无用元件，再对整张网表重新计分，共享结果只计一次。每种提取策略最多尝试 3 轮整图改写，未改善时停止。有限搜索不保证全局最优。
@@ -115,7 +117,13 @@ py -m verilog2tc examples/rv32i.v -t rv32i -Ofast -l pcl --effort fast --debug -
 
 - 模型参考 20261213 压缩包中的 `compile.dll`（SHA-256 `bd424ddb8e243391908ad62e54d3aad59754a0a56f6794d49029497af6c60206`）。静态检查可见 `default<O2>`、`condfold`、`condmerge`、`lcm_sink_min_ops` 等标记。随附 `opt.ini` 开启 FDP、DCE、GSA、LCM，关闭单步刷新和 LCM post。
 - 将单拍逻辑转成 SSA，先读旧状态再写入下一拍。输出和状态写入是观察点，RAM 用有副作用的外部调用近似。使用本机 LLVM O2 实际优化这段 IR，消除死代码、常量和冗余运算。没有复现游戏的 Simplex 前端、插件私有优化、跨周期循环或真实 RAM 访存。
-- `-Ofast` 分别使用仿真、均衡、尺寸三种局部提取策略，用整图 LLVM 结果和原始 `-O2` 比较。优先降低 `cost.player.work`。静态成本相同时，优先选择存在更多条件下沉机会的方案，再比较深度、元件数、引脚负载、线长和交叉。
+- `-Ofast` 分别使用仿真、均衡、尺寸三种局部提取策略，用整图 LLVM 结果和原始 `-O2` 比较。优先降低 `cost.player.work`。静态成本相同时，依次比较优化前的 `lcm.work` 和 LLVM 优化后的 `sinkable`，优先选择下沉机会较多的方案，再比较深度、元件数、引脚负载、线长和交叉。
+
+- `-Ofast` 额外尝试将多位全零或全一掩码与数据的按位与恢复成 MUX，并将互补的两路合并为一个 MUX。保留显式开关和三态输出。`search.mask_to_mux` 统计候选改写次数，包含中间步骤，最终采用的方案看 `selected` 和 `cost`。
+- `-Ofast` 的 `branch` 搜索会沿分支独占的算术路径消除重复选择，合并同一结果的多路使能，并尝试把带常量旁路的输入 MUX 移到运算结果端。只有整图评分改善的候选才会替换原图。详见[条件运算样例](docs/simulation-comparison.md#条件运算样例)。
+- `cost.player.lcm` 在 LLVM 优化前用 TC 网表近似 SimpleX HIR。默认门槛 5 分，定义回溯深度 8。乘法计 2，除法和取余计 8。没有 llvmlite 时仍提供该估算。
+
+使用 [sim-compare 和 sim-report](docs/simulation-comparison.md) 对比 O2、Ofast 及其字段译码版本，关联插件日志和实测 MHz。
 - 扁平导出加 `--debug` 可在各档的 `layout_debug/optimizer.json` 查看 `cost.player`。其中 `before/after` 为 LLVM 优化前后 IR 指令数，`opcodes` 为优化后分类。估算 `work` 时不计截断、零扩展、位转换、地址偏移和返回，乘法及调用计 3，无符号除法和取模计 12，其他指令计 1。`sinkable` 参考配置中的 5 轮与最少 5 项阈值，从 select 分支向上统计独占且可安全下沉的运算，不推测分支概率，不从总成本中直接扣除。
 - 评分会受 LLVM 版本和目标平台影响。报告记录这两项以便复现。权重没有用游戏计时校准，无法换算为实际频率。
 

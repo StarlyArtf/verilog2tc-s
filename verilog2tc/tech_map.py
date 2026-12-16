@@ -59,7 +59,7 @@ def _is_const_bits(bits: list) -> tuple[bool, int]:
 class YosysToTCMapper:
     def __init__(self, module_name: str, mod_def: dict, *, opt_level=2, field_decode=False):
         self.field_decode = field_decode
-        self.optimizer = TCOptimizer(opt_level)
+        self.optimizer = TCOptimizer(opt_level, field_decode=field_decode)
         self.module_name = module_name
         self.mod = mod_def
         self.g = TCNetlist(name=module_name, optimize=True)

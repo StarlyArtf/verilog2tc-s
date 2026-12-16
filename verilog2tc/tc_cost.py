@@ -72,7 +72,10 @@ def score(m, profile, layout=None):
         return n, area, cells, depth, pressure, wire
     if profile == "simulation":
         player = m["player"]
-        return player.get("work", work), -player.get("sinkable", 0), depth, n, pressure, wire, crossings
+        fdp = player.get("fdp", {}) if m.get("joint") else {}
+        return (player.get("work", work), -fdp.get("score", 0),
+                -player.get("lcm", {}).get("work", 0), -fdp.get("linked_work", 0),
+                -player.get("sinkable", 0), depth, n, pressure, wire, crossings)
     value = (100*n + 2*cells + 25*work + 180*depth + 5*pressure
              + area//30 + wire//5 + crossings)
     return value, n, depth, work
