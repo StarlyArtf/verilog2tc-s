@@ -2,7 +2,7 @@
 
 from itertools import product
 
-from .tc_geometry import IO_CELL_SIZE, footprint
+from .tc_geometry import IO_CELL_SIZE, external_offset, footprint
 
 SIDE = 128 * IO_CELL_SIZE
 LOW = -(SIDE // 2)
@@ -58,8 +58,8 @@ def check_canvas(components, wires, *, shapes=None, target="foundry"):
     return box
 
 
-def center_offset(components, box, *, preserve_phase=False, target="foundry"):
-    """Try the closest representative of each I/O grid phase, at most 64."""
+def center_offset(components, box, *, preserve_phase=False, target="foundry", shapes=None):
+    """Search near the center, deduplicating periodic I/O grid phases."""
     require_size(box, target=target)
     label, side = CANVASES[target]
     low, high = -side//2, side//2-1
@@ -71,27 +71,49 @@ def center_offset(components, box, *, preserve_phase=False, target="foundry"):
 
     def rank(delta):
         residual = [abs(box[i]+box[i+2]+2*delta[i]-low-high) for i in range(2)]
-        # Constructive compaction depends on the distance to I/O cell edges.
+        # Retain the original track phase only for equally central solutions.
         shifted = preserve_phase and any(v % IO_CELL_SIZE for v in delta)
-        return shifted, sum(residual), max(residual), delta
+        return sum(r*r for r in residual), shifted, delta
 
+    from .tc_pin_constraints import BlockedPin
+    from .tc_pin_map import check_pin_access
+
+    blocked = None
     seen = set()
     for dx, dy in sorted(product(offsets(box[0],box[2]), offsets(box[1],box[3])), key=rank):
-        phase = dx % IO_CELL_SIZE, dy % IO_CELL_SIZE
+        # Signed division breaks eight-cell periodicity at -127.
+        phase = ((dx, dy) if min(box[0]+dx, box[1]+dy) < -127 else
+                 (dx % IO_CELL_SIZE, dy % IO_CELL_SIZE, None))
         if phase in seen:
             continue
         seen.add(phase)
-        if len({((x+dx)//IO_CELL_SIZE, (y+dy)//IO_CELL_SIZE) for x,y in ports}) == len(ports):
-            return dx, dy
+        moved = [(x + dx, y + dy) for x, y in ports]
+        if len({(x // IO_CELL_SIZE, y // IO_CELL_SIZE) for x, y in moved}) != len(ports):
+            continue
+        if ports and target == "foundry":
+            # Exterior slots use the engine projection, internal cells use floor.
+            if len(set(map(external_offset, moved))) != len(ports):
+                continue
+            if shapes is not None:
+                try:
+                    check_pin_access(components, shapes, offset=(dx, dy))
+                except BlockedPin as error:
+                    blocked = error
+                    continue
+        return dx, dy
+    if blocked is not None:
+        raise blocked
     raise WorkshopError(f"{label} {side}x{side}: no legal I/O grid offset for bounds {box}")
 
 
 def center(components, wires, *, shapes=None, preserve_phase=False, target="foundry", offset=None):
+    shapes = (list(shapes) if shapes is not None else
+              [footprint(c["kind"], c["pos"], c.get("rot", 0)) for c in components])
     box = bounds(components, wires, shapes=shapes)
     _, side = CANVASES[target]
     low, high = -side//2, side//2-1
     dx, dy = offset if offset is not None else center_offset(
-        components, box, preserve_phase=preserve_phase, target=target)
+        components, box, preserve_phase=preserve_phase, target=target, shapes=shapes)
 
     def move(point):
         return point[0]+dx, point[1]+dy
@@ -104,6 +126,8 @@ def center(components, wires, *, shapes=None, preserve_phase=False, target="foun
     w, h = dimensions(box)
     report = dict(target=target, side=side, limits=(low, high), offset=(dx,dy), width=w, height=h,
                   area=w*h, bounds=(*move(box[:2]), *move(box[2:])))
+    report["center_error"] = tuple((a + b - low - high) / 2 for a, b in
+                                   zip(report["bounds"][:2], report["bounds"][2:]))
     return parts, routes, report
 
 

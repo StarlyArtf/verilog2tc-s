@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from .tc_binary import parse_circuit_bytes
-from .tc_geometry import external_offset, footprint, IO_CELL_SIZE
+from .tc_geometry import external_offset, footprint, slot_anchor
 from .tc_workshop import LOW, HIGH
 from .tc_pin_constraints import (
     MODES, OPTIONS, RAYS, _open_sides, check_options, extended, group_key, legal_delta, side_of,
@@ -41,21 +41,25 @@ def _unique(pairs):
     return result
 
 
-def check_pin_access(parts, shapes=None):
+def check_pin_access(parts, shapes=None, *, offset=(0, 0)):
     """Check exterior grid rays against other ports and projected logic, never wires."""
+    def project(point):
+        return external_offset((point[0] + offset[0], point[1] + offset[1]))
+
     slots = {}
     occupied = set()
     for index, c in enumerate(parts):
         if c["kind"] in DIRECTIONS:
-            slot = external_offset(c["pos"])
+            slot = project(c["pos"])
+            name = c.get("user_label", index)
             if slot in slots:
-                raise ValueError(f"{c['user_label']} and {slots[slot]} share exterior slot {slot}")
-            slots[slot] = c["user_label"]
+                raise ValueError(f"{name} and {slots[slot]} share exterior slot {slot}")
+            slots[slot] = name
         else:
             shape = shapes[index] if shapes is not None else footprint(c["kind"], c["pos"], c["rot"])
-            occupied.update(map(external_offset, shape.body))
-            occupied.update(map(external_offset, shape.inputs))
-            occupied.update(map(external_offset, shape.outputs))
+            occupied.update(map(project, shape.body))
+            occupied.update(map(project, shape.inputs))
+            occupied.update(map(project, shape.outputs))
     return _open_sides(slots, occupied)
 
 
@@ -81,7 +85,7 @@ def validate_pins(pins, graph=None, *, policy="strict", mode=None, exclude=()):
             continue
         slot = spec.get("slot")
         if (not isinstance(slot, list) or len(slot) != 2 or
-                any(type(v) is not int or not LOW <= v * IO_CELL_SIZE <= HIGH for v in slot)):
+                any(type(v) is not int or not LOW <= slot_anchor(v) <= HIGH for v in slot)):
             raise ValueError(f"{name}: invalid Foundry slot {slot}")
         if tuple(slot) in slots:
             raise ValueError(f"{name} and {slots[tuple(slot)]} share exterior slot {slot}")

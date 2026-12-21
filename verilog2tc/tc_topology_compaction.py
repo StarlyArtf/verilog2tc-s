@@ -50,7 +50,10 @@ def _checked(graph, recognition, board, context, tracks, required):
     # of redundant wire leaves. All candidates work on fresh board records.
     pins = {p for c in board["components"] for shape in [footprint(c["kind"], c["pos"], c["rot"])]
             for p in (*shape.inputs, *shape.outputs)}
+    from .tc_wire_comments import annotate_flat
     wires = cleanup_wires(board["wires"], pins)
+    if any(w.get("comment") for w in board["wires"]):
+        annotate_flat(graph, board["components"], wires)
     board = parse_circuit_bytes(serialize_circuit_v16(_header(board), board["components"], wires),
                                 legacy_fallback=False)
     from .tc_workshop import check_canvas
@@ -325,6 +328,18 @@ def compact_topology(graph, board, debug, config):
     required = {t["net"] for t in tracks if t["kind"]=="Logical Bus" and t["actual"]}
     baseline = _checked(graph, recognition, board, context, tracks, required)
     stages = {"baseline": baseline}
+    # The exported board is centered to a single cell. Restore the planner's
+    # original I/O grid phase on a working copy for phase-sensitive cuts.
+    canvas = debug.get("metrics", {}).get("canvas", {})
+    if "offset" in canvas and "pin_planning" not in canvas:
+        dx, dy = (round(x / IO_CELL_SIZE) * IO_CELL_SIZE - x for x in canvas["offset"])
+        if dx or dy:
+            working = _remapped(lambda p: (p[0]+dx, p[1]+dy), board, context, tracks)
+            try:
+                baseline = _checked(graph, recognition, *working, required)
+            except (AssertionError, ValueError, RuntimeError):
+                # Near the canvas limits only the exported phase may fit.
+                pass
     history = {"attachment": [], "channels": [], "constraints": [], "joint": {}}
     best = baseline
     candidate_score = None

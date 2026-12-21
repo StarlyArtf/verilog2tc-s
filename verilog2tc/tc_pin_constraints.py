@@ -2,14 +2,14 @@
 from collections import defaultdict
 from heapq import heappop, heappush
 
-from .tc_geometry import IO_CELL_SIZE, external_offset
+from .tc_geometry import IO_CELL_SIZE, external_offset, slot_anchor, boundary_slot
 from .tc_workshop import LOW, HIGH
 
 MODES = ("fixed", "horizontal", "vertical", "edge", "flexible", "auto")
 OPTIONS = ("mode", "side", "group", "max_move")
 VECTORS = {"left": (-1, 0), "right": (1, 0), "top": (0, -1), "bottom": (0, 1)}
 RAYS = {"top": "up", "bottom": "down", "left": "left", "right": "right"}
-MIN_SLOT, MAX_SLOT = LOW // IO_CELL_SIZE, HIGH // IO_CELL_SIZE
+MIN_SLOT, MAX_SLOT = boundary_slot(LOW, 1), boundary_slot(HIGH, -1)
 
 
 class BlockedPin(ValueError):
@@ -134,21 +134,21 @@ def _axis_origin(center, bounds, members, supplied, axis):
             continue
         sign = VECTORS[side][axis]
         inner = min(sign*supplied[i]["slot"][axis] for i in ids)
-        threshold = bounds[side] - sign*inner*IO_CELL_SIZE
+        threshold = bounds[side] - slot_anchor(sign*inner)
         room = min(MAX_SLOT-x if sign > 0 else x-MIN_SLOT
                    for x in (supplied[i]["slot"][axis] for i in ids))
         limit = min([room] + [supplied[i].get("max_move", room) for i in ids])
         if spec.get("mode") == "fixed":
             limit = 0
-        bound = threshold - sign*limit*IO_CELL_SIZE
+        bound = bounds[side] - slot_anchor(sign*(inner+limit))
         if sign > 0:
             lo = bound if lo is None else max(lo, bound)
         else:
             hi = bound if hi is None else min(hi, bound)
-        constraints.append((sign, threshold, len(ids)))
+        constraints.append((sign, threshold, len(ids), inner))
     if not constraints:
         return center
-    cuts = [t for _, t, _ in constraints]
+    cuts = [t for _, t, _, _ in constraints]
     lo = min(center, *cuts) if lo is None else lo
     hi = max(center, *cuts) if hi is None else hi
     if lo > hi:
@@ -159,10 +159,11 @@ def _axis_origin(center, bounds, members, supplied, axis):
 
     def score(origin):
         count = maximum = total = 0
-        for sign, threshold, size in constraints:
+        for sign, threshold, size, inner in constraints:
             distance = sign*(threshold-origin)
             if distance > 0:
-                move = (distance+IO_CELL_SIZE-1)//IO_CELL_SIZE
+                edge = boundary_slot(threshold + slot_anchor(sign * inner) - origin, sign)
+                move = sign * edge - inner
                 count += size
                 maximum = max(maximum, move)
                 total += size*move
@@ -225,8 +226,7 @@ def plan_slots(plan, points, origin, bounds):
     for side, vector in VECTORS.items():
         axis = int(side in ("top", "bottom"))
         sign = vector[axis]
-        distance = sign*(bounds[side]-(cx, cy)[axis])
-        edges[side] = sign*((distance+IO_CELL_SIZE-1)//IO_CELL_SIZE)
+        edges[side] = boundary_slot(bounds[side]-(cx, cy)[axis], sign)
     occupied = {external_offset((x-cx, y-cy)) for x, y in points}
 
     initial = []

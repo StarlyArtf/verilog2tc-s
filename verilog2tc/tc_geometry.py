@@ -13,9 +13,26 @@ PROTECTED_BODIES = frozenset({"cc_input", "cc_output", "custom", "push_button",
                               "probe_wire_bit", "probe_wire_word"})
 
 
+def external_slot(value: int) -> int:
+    """TC get_custom_position (Steam build 27514765), signed div toward zero."""
+    biased = value + 127
+    return (biased + (7 if biased < 0 else 0)) // IO_CELL_SIZE - 15
+
+
 def external_offset(anchor: Point) -> Point:
-    """Engine instance slots are rounded from Foundry coordinates / 8."""
-    return (anchor[0] + 4) // 8, (anchor[1] + 4) // 8
+    return external_slot(anchor[0]), external_slot(anchor[1])
+
+
+def slot_anchor(slot: int) -> int:
+    """Keep three cells of routing slack on both sides of the pin anchor."""
+    # Truncation widens slot -15 to [-134, -120].
+    return slot * IO_CELL_SIZE - (10 if slot < -15 else 3)
+
+
+def boundary_slot(value: int, sign: int) -> int:
+    """Nearest slot whose anchor is at or beyond value in the given direction."""
+    slot = external_slot(value)
+    return slot + sign if sign * (slot_anchor(slot) - value) < 0 else slot
 
 
 class GeometryError(AssertionError):

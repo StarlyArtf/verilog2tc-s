@@ -494,8 +494,7 @@ def _has_combinational_cycle(components, shapes, wires):
     return visited != len(active)
 
 
-def _check_hierarchy_lvs(graph, components, shapes, geometry, physical_nodes, instances, child_index, by_label):
-    point_net = {p: i for i, n in enumerate(geometry.nets) for p in n["endpoints"]}
+def _hierarchy_pads(graph, components, shapes, physical_nodes, instances, child_index, by_label):
     pads = {}
     for node, physical in physical_nodes.items():
         shape = shapes[physical]
@@ -514,6 +513,23 @@ def _check_hierarchy_lvs(graph, components, shapes, geometry, physical_nodes, in
             point = x+dx,y+dy
             node = by_label[instance.proxies[port.name]]
             pads[node] = ((), point) if port.direction == "output" else ((point,), None)
+    return pads
+
+
+def _annotate_hierarchy(graph, components, wires, chips, physical_nodes, instances, child_index, by_label):
+    from .tc_wire_comments import annotate_wires
+
+    shapes = [_shape(c, chips) for c in components]
+    pads = _hierarchy_pads(graph, components, shapes, physical_nodes, instances, child_index, by_label)
+    drivers = {pin: node for node, (_, pin) in pads.items() if pin is not None}
+    names = {by_label[proxy]: f"{instance.name}.{port}"
+             for instance in instances for port, proxy in instance.proxies.items()}
+    annotate_wires(graph, wires, drivers, names)
+
+
+def _check_hierarchy_lvs(graph, components, shapes, geometry, physical_nodes, instances, child_index, by_label):
+    point_net = {p: i for i, n in enumerate(geometry.nets) for p in n["endpoints"]}
+    pads = _hierarchy_pads(graph, components, shapes, physical_nodes, instances, child_index, by_label)
     drivers = {}
     for node, (_, pin) in pads.items():
         net = point_net.get(pin)
@@ -535,7 +551,7 @@ def _check_hierarchy_lvs(graph, components, shapes, geometry, physical_nodes, in
 
 def _build_bridge_plan(
     plan, graph, instances, chips, original, flat_wires, by_label, inputs, outputs,
-    architecture, custom_id, description, canvas_target, *, pass_through=False,
+    architecture, custom_id, description, canvas_target, *, pass_through=False, wire_comments=False,
     pins=None, preserve=False,
 ):
     """Materialize and fully route one interface-plan candidate."""
@@ -730,6 +746,8 @@ def _build_bridge_plan(
     header = build_custom_component_header(
         custom_id, description, sorted({instance.chip.id for instance in instances}),
     )
+    if wire_comments:
+        _annotate_hierarchy(graph, components, wires, chips, physical_nodes, instances, child_index, by_label)
     blob = serialize_circuit_v16(header, components, wires)
     actual = parse_circuit_bytes(blob, legacy_fallback=False)
     actual_shapes = [_shape(component, chips) for component in actual["components"]]
@@ -795,6 +813,8 @@ def _build_bridge_plan(
             custom_id, description,
             sorted({instance.chip.id for instance in instances}),
         )
+        if wire_comments:
+            _annotate_hierarchy(graph, components, wires, chips, physical_nodes, instances, child_index, by_label)
         blob = serialize_circuit_v16(header, components, wires)
         actual = parse_circuit_bytes(blob, legacy_fallback=False)
         actual_shapes = [_shape(component, chips) for component in actual["components"]]
@@ -925,6 +945,7 @@ def render_module(
                 candidate_blob, candidate = _build_bridge_plan(
                     plan, graph, instances, chips, original, flat_wires, by_label, inputs, outputs,
                     architecture, custom_id, description, canvas_target, pass_through=pass_through,
+                    wire_comments=config.wire_comments,
                     pins=pins, preserve=preserve,
                 )
             except (ValueError, AssertionError, RuntimeError) as error:
@@ -990,7 +1011,8 @@ def render_module(
     child_y = 8 + 4 * max(len(inputs), len(outputs)) + 32
     for instance in instances:
         port_count = len(instance.chip.ports)
-        extra = max((abs(p.offset[0]) for p in instance.chip.ports), default=8)
+        outline = _shape({"kind": "custom", "custom_id": instance.chip.id, "pos": (0, 0)}, chips)
+        extra = max((abs(x) for x, _ in _component_points(outline)), default=8)
         child_x += port_count + extra + 6
         component = dict(
             kind="custom", pos=(child_x, child_y), rot=0, permanent_id=instance.permanent_id,
@@ -1178,6 +1200,8 @@ def render_module(
     layout_info.update(canvas=report, width=report["width"], height=report["height"], area=report["area"])
     if not architecture:
         layout_info["workshop"] = report
+    if config.wire_comments:
+        _annotate_hierarchy(graph, components, wires, chips, native_nodes | external_index, instances, child_index, by_label)
     blob = serialize_circuit_v16(header, components, wires)
     actual = parse_circuit_bytes(blob, legacy_fallback=False)
     if any(n["kind"] in ("sram", "sram_bank") for n in graph.nodes):

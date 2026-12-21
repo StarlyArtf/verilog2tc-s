@@ -294,6 +294,9 @@ def run(base, output, *, rtl=(), top=None, cycles=200, config=None, ablation=Tru
         if name == stages[0][0]:
             shutil.copyfile(base,circuit_file)
         else:
+            from .tc_wire_comments import annotate_flat
+            annotate_flat(graph, original["components"], wires, original_wires=original["wires"],
+                          generate=config.wire_comments)
             circuit_file.write_bytes(serialize_circuit_v16(header,original["components"],wires))
         board = parse_circuit_v16(str(circuit_file))
         if original["components"] != board["components"]:

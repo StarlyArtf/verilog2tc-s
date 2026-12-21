@@ -56,6 +56,34 @@ class WorkshopTests(unittest.TestCase):
         self.assertEqual(routes[0]["start"], routes[0]["points"][0])
         self.assertEqual(check_canvas(parts, routes), report["bounds"])
 
+    def test_final_center_includes_detour_even_with_reserved_tracks(self):
+        parts = [dict(kind="not_bit", pos=(8, 4), rot=0)]
+        points = [(-12, -9), (-12, 14), (17, 14)]
+        for target in ("foundry", "architecture"):
+            moved, wires, report = center(parts, [dict(points=points)], target=target,
+                                          preserve_phase=True)
+            self.assertEqual(report["center_error"], (0, 0))
+            self.assertEqual(report["offset"], (-3, -3))
+            self.assertEqual(moved[0]["pos"], (5, 1))
+            self.assertEqual(wires[0]["points"], [(x-3, y-3) for x, y in points])
+            self.assertEqual(report["bounds"], bounds(moved, wires))
+
+    def test_center_avoids_shared_exterior_slot(self):
+        ports = [dict(kind="cc_input", pos=(x, 0)) for x in (1, 8)]
+        _, _, report = center(ports, [dict(points=[(-20, -20), (19, 19)])])
+        # Internal cells differ at zero offset, but both exterior slots project to 1.
+        self.assertEqual(report["center_error"], (1, 0))
+
+    def test_center_moves_to_nearest_open_phase(self):
+        from types import SimpleNamespace
+        parts = [dict(kind="cc_input", pos=(-3, -3)), dict(kind="custom", pos=(5, -3))]
+        shapes = [SimpleNamespace(body=[], inputs=[], outputs=[]),
+                  SimpleNamespace(body=[(-11, -3), (5, -3), (-3, -11), (-3, 1)], inputs=[], outputs=[])]
+        _, _, report = center(parts, [dict(points=[(-20, -20), (19, 19)])], shapes=shapes)
+        self.assertEqual(report["center_error"], (0, -1))
+        _, _, locked = center(parts, [], shapes=shapes, offset=(8, -1))
+        self.assertEqual(locked["offset"], (8, -1))
+
     def test_overflow_preserves_previous_export(self):
         graph, placement = straight(1020)
         with (

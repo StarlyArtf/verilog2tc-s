@@ -3,6 +3,7 @@ CLI entry point for `verilog2tc`:
   verilog2tc input.v [more.v ...] [-t TopModule] -o out_dir/circuit.data [--verify] [--cycles 200]
 """
 import argparse
+from dataclasses import replace
 import json
 import os
 import re
@@ -239,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-t", "--top", default=None, help="Top module name (default: auto-detect)")
     ap.add_argument("-o", "--output", required=True, help="Flat circuit.data file/folder or new hierarchical package directory")
     ap.add_argument("-d", "--desc", default="", help="Custom component description in Turing Complete")
+    ap.add_argument("--wire-comments", "--pin-comments", action="store_true",
+                    help="Label each exported wire with its signal name and bit width (default: off)")
     ap.add_argument("-v", "--verify", action="store_true", help="Verify equivalence against Icarus Verilog")
     ap.add_argument("-n", "--cycles", type=int, default=200, help="Number of cycles for --verify (default: 200)")
     ap.add_argument("-O", "--opt-level", type=parse_level, choices=(0, 1, 2, 3, "s", "fast"), default=2,
@@ -304,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         ConfigResolver.record_mode_usage(resolved, args.layout)
-        config = resolved.config
+        config = replace(resolved.config, wire_comments=args.wire_comments)
         if args.cycles < 1:
             raise ValueError("--cycles must be positive")
         topology_feedback = args.layout == "topology" and not package_hierarchy

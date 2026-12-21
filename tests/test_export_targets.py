@@ -39,7 +39,19 @@ class ExportTargetTests(unittest.TestCase):
                                 "--hierarchy", hierarchy, "--effort", "fast", "-v", "-n", "12", "-q"]
                         if hierarchy == "flat":
                             args.append("--debug")
+                        plain = output.with_name(output.name + "-plain")
+                        plain_args = [str(plain) if arg == str(output) else arg for arg in args]
+                        self.assertEqual(main(plain_args), 0)
+                        args.append("--wire-comments" if hierarchy == "preserve" else "--pin-comments")
                         self.assertEqual(main(args), 0)
+                        for file in output.rglob("circuit.data"):
+                            baseline = parse_circuit_bytes((plain/file.relative_to(output)).read_bytes())
+                            labeled = parse_circuit_bytes(file.read_bytes())
+                            self.assertTrue(all(not w["comment"] for w in baseline["wires"]))
+                            for wire in labeled["wires"]:
+                                self.assertTrue(wire["comment"])
+                                wire["comment"] = ""
+                            self.assertEqual(baseline, labeled)
                         if hierarchy == "preserve":
                             manifest = json.loads((output/"hierarchy.json").read_text())
                             self.assertEqual(manifest["top_layout"]["canvas"]["side"],
@@ -50,6 +62,10 @@ class ExportTargetTests(unittest.TestCase):
                         else:
                             path = output/"circuit.data"
                         board = parse_circuit_bytes(path.read_bytes(), legacy_fallback=False)
+                        self.assertTrue(board["wires"])
+                        self.assertTrue(all(w["comment"] for w in board["wires"]))
+                        if hierarchy == "preserve":
+                            self.assertIn("u.y (8 bit)", {w["comment"] for w in board["wires"]})
                         self.assertEqual(board["custom_id"] == 0, target == "architecture")
                         self.assertEqual(bool(board["dependencies"]), hierarchy == "preserve")
                         kinds = {c["kind"] for c in board["components"]}

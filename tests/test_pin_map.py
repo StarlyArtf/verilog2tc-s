@@ -22,6 +22,23 @@ class PinMapTests(unittest.TestCase):
                                   locked_pins=pins, verbose=False)
         self.assertEqual(pin_map(board), pins)
 
+    def test_engine_21344_slots(self):
+        from verilog2tc.tc_geometry import external_offset, slot_anchor, external_slot, boundary_slot
+        # Overture child pins and both edges of the signed division transition.
+        for pos, expected in [((-67, 3), (-8, 1)), ((66, -5), (9, 0)),
+                              ((-37, -10), (-4, -1)), ((-23, 7), (-2, 1)),
+                              ((-135, -134), (-16, -15)), ((-120, -119), (-15, -14))]:
+            self.assertEqual(external_offset(pos), expected)
+        for v in range(-512, 512):
+            self.assertEqual(external_slot(v), int((v + 127) / 8) - 15)
+            for sign in (-1, 1):
+                s = boundary_slot(v, sign)
+                self.assertGreaterEqual(sign * (slot_anchor(s) - v), 0)
+                self.assertLess(sign * (slot_anchor(s - sign) - v), 0)
+        for slot in range(-63, 65):
+            for step in range(-3, 4):
+                self.assertEqual(external_slot(slot_anchor(slot) + step), slot)
+
     def test_manual_slots(self):
         g = self.graph()
         pins = pin_map(route_and_emit(g, layout="pcl", verbose=False)[0])

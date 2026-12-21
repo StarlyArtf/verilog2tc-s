@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from .tc_auto_hierarchy import partition_netlist
-from .tc_binary import parse_circuit_bytes
+from .tc_binary import parse_circuit_bytes, with_custom_id
 from .tc_hierarchical_layout import (
     Chip, Instance, Port, _shape, _component_points, external_offset, prepare_module, render_module,
 )
@@ -185,7 +185,7 @@ def expand_hierarchy(root: Module) -> TCNetlist:
 
 
 def _render_definition(logical, children, name, config, layout_mode, *, architecture=False,
-                       pins=None, prepared=None):
+                       pins=None, prepared=None, child=False):
     key = logical.name
     custom_id = 0 if architecture else _identity(name, key)
     try:
@@ -203,14 +203,23 @@ def _render_definition(logical, children, name, config, layout_mode, *, architec
         board = parse_circuit_bytes(blob, legacy_fallback=False)
         layout["pins"] = exported_pins(board, pins)
         ports = _public_ports(layout["pins"], logical, children)
-        if pins:
-            # Arbitrary faces cannot be represented by a rectangle between
-            # input and output columns. Project the actual child geometry.
+        if child:
+            # The same RTL can expose different pad offsets and even a different
+            # order under another layout. Never bind a parent to that other shell.
+            interface = sorted((p.name, p.direction, p.width, p.offset) for p in ports)
+            custom_id = _identity(name, key, json.dumps([interface, sorted(board["dependencies"])]))
+            blob = with_custom_id(blob, custom_id)
             chips = {inst.chip.id: inst.chip for _, inst in children}
-            physical = board["components"]
-            body = frozenset(external_offset(point) for part in physical
+            body = frozenset(external_offset(point) for part in board["components"]
                              if part["kind"] not in ("cc_input", "cc_output")
                              for point in _component_points(_shape(part, chips))) - {p.offset for p in ports}
+            if not pins:
+                # Keep the solid two-sided shell as a routing keepout too.
+                # Sparse internal logic must not open holes through its face.
+                shell = _shape({"kind": "custom", "pos": (0, 0), "custom_id": custom_id},
+                               {custom_id: Chip(custom_id, ports)})
+                body |= shell.body
+            layout["body_cells"] = len(body)
     return Chip(custom_id, ports, body), blob, layout
 
 
@@ -254,6 +263,7 @@ def export_hierarchy(design: dict, top: str, output: Path, name: str,
         chip, blob, layout = _render_definition(
             logical, instances, name, config, layout_mode, architecture=architecture,
             pins=pins.resolve(logical, instances, root=key == top, architecture=architecture),
+            child=key != top,
         )
         built[key] = Module(key, _display_name(key, data), logical, clocks,
                             chip, instances, blob, layout)
@@ -298,11 +308,11 @@ def export_auto_hierarchy(graph, clocks, output, name, config, *, top_kind, layo
         if inferred:
             requested = parent_sides(prepared, group)
         try:
-            chip, blob, layout = _render_definition(part.graph, [], name, config, layout_mode, pins=requested)
+            chip, blob, layout = _render_definition(part.graph, [], name, config, layout_mode, pins=requested, child=True)
         except (ValueError, AssertionError, RuntimeError) as error:
             if not inferred:
                 raise
-            chip, blob, layout = _render_definition(part.graph, [], name, config, layout_mode)
+            chip, blob, layout = _render_definition(part.graph, [], name, config, layout_mode, child=True)
             layout["pin_fallback"] = str(error)
         layout["pin_source"] = ("default" if "pin_fallback" in layout else
                                 "parent" if inferred else "explicit")

@@ -304,6 +304,14 @@ def parse_circuit_v16(path: str) -> dict:
         return parse_circuit_bytes(file.read())
 
 
+def with_custom_id(blob: bytes, custom_id: int) -> bytes:
+    """Finalize a generated Foundry ID without re-encoding components or RAM ports."""
+    payload = snappy_decompress(blob[1:])
+    if blob[0] != TARGET.format_version or not struct.unpack_from("<q", payload)[0] or not custom_id:
+        raise ValueError("Expected a nonzero v16 Foundry definition ID")
+    return blob[:1] + snappy_compress(struct.pack("<q", custom_id) + payload[8:])
+
+
 def parse_circuit_bytes(raw: bytes, *, legacy_fallback: bool = True) -> dict:
     if not raw or raw[0] != TARGET.format_version:
         raise ValueError("Expected a TC v16 circuit")

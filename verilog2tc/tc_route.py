@@ -40,6 +40,7 @@ from .tc_structure import recognize
 from .tc_topology import Net, analyze_nets
 from .tc_validation import validate_layout
 from .tc_strategy import candidate_cost, quality, search_plan
+from .tc_wire_comments import annotate_flat
 from .tc_workshop import bounds, center, center_offset, dimensions, check_canvas, require_size, translate_guides
 
 
@@ -1946,6 +1947,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 frame.record(workshop)
             else:
                 tc_comps, wires, workshop = center_candidate(tc_comps, wires)
+            if config.wire_comments:
+                annotate_flat(g, tc_comps, wires)
             blob = serialize_circuit_v16(hdr, tc_comps, wires)
             parsed = decode_ram(parse_circuit_bytes(blob, legacy_fallback=False))
             geometry = validate_layout(g, parsed, ignore_bodies=pass_through)
@@ -1994,6 +1997,8 @@ def _emit_strategy(g, custom_id, description, verbose, layout, config, requested
                 alternative, feedback = select_adaptive_board(g, parsed, config)
                 if feedback["candidate_accepted"]:
                     parts, routes, proposed = center_candidate(alternative["components"], alternative["wires"])
+                    if config.wire_comments:
+                        annotate_flat(g, parts, routes)
                     data = serialize_circuit_v16(hdr, parts, routes)
                     final = decode_ram(parse_circuit_bytes(data, legacy_fallback=False))
                     verified = validate_layout(g, final)

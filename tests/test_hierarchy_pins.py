@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from verilog2tc.cli import main
+from verilog2tc.tc_binary import parse_circuit_bytes
 from verilog2tc.tc_hierarchical import export_auto_hierarchy, export_hierarchy
 from verilog2tc.tc_hierarchy_pins import HierarchyPins
 from verilog2tc.tc_ir import TCNetlist
@@ -35,6 +36,32 @@ class HierarchyPinTests(unittest.TestCase):
         self.top = {"a": pin(-6, -1, "left"), "y": pin(6, 1, "right", "output")}
         self.middle = {"a": pin(0, -4, "top"), "y": pin(0, 4, "bottom", "output")}
         self.leaf = {"a": pin(3, 0, "right"), "y": pin(-3, 0, "left", "output")}
+
+    def test_child_ids_track_interface_and_propagate_to_parents(self):
+        ids = []
+        for tag, mode, span in (("small", "pcl", 3), ("large", "pcl-ex", 5),
+                                ("repeat", "pcl", 3)):
+            leaf = {"a": pin(span, 0, "right"), "y": pin(-span, 0, "left", "output")}
+            policy = HierarchyPins(self.top, {"middle": self.middle, "leaf": leaf})
+            result = export_hierarchy(design(), "top", self.root/tag, "pkg",
+                                      layout_mode=mode, pins=policy)
+            boards = {key: parse_circuit_bytes(path.read_bytes(), legacy_fallback=False)
+                      for key, path in {**result.definitions, "top": result.top_path}.items()}
+            for parent, child in (("top", "middle"), ("middle", "leaf")):
+                board = boards[parent]
+                instance, = [c for c in board["components"] if c["kind"] == "custom"]
+                self.assertEqual(board["dependencies"], [boards[child]["custom_id"]])
+                self.assertEqual(instance["custom_id"], boards[child]["custom_id"])
+                x, y = instance["pos"]
+                ends = {w[k] for w in board["wires"] for k in ("start", "end")}
+                for spec in policy.modules[child].values():
+                    dx, dy = spec["slot"]
+                    self.assertIn((x + dx, y + dy), ends)
+            ids.append(tuple(boards[k]["custom_id"] for k in ("leaf", "middle", "top")))
+        self.assertEqual(ids[0], ids[2])
+        self.assertNotEqual(ids[0][0], ids[1][0])
+        self.assertNotEqual(ids[0][1], ids[1][1])
+        self.assertEqual(ids[0][2], ids[1][2])
 
     def test_nested_public_slots_and_four_faces(self):
         for mode in ("pcl", "topology", "pcl-ex"):

@@ -155,6 +155,7 @@ class LayoutConfig:
     routing: RoutingOptions = field(default_factory=RoutingOptions)
     # Set per exported file, never inherited by Foundry children of an architecture.
     canvas_target: str = "foundry"
+    wire_comments: bool = False
 
     def __post_init__(self):
         if self.schema_version != 2:

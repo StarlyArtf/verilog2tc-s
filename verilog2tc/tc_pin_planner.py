@@ -2,8 +2,8 @@
 from heapq import heappop, heappush
 from typing import NamedTuple
 
-from .tc_pin_constraints import _open_sides, extended, new_slots, plan_slots
-from .tc_geometry import external_offset, footprint, IO_CELL_SIZE
+from .tc_pin_constraints import _open_sides, extended, new_slots, plan_slots, MIN_SLOT, MAX_SLOT
+from .tc_geometry import external_offset, footprint, IO_CELL_SIZE, slot_anchor, boundary_slot
 from .tc_workshop import LOW, HIGH
 
 
@@ -48,7 +48,7 @@ class PinPlacement(NamedTuple):
 def _new_ports(ports, supplied):
     """Allocate stable rows before backend placement, leaving X to the core envelope."""
     used = {(s["direction"], s["slot"][1]) for s in supplied.values()}
-    rows = range(LOW // IO_CELL_SIZE, HIGH // IO_CELL_SIZE + 1)
+    rows = range(MIN_SLOT, MAX_SLOT + 1)
     result = {}
     for node in ports:
         if node["id"] in supplied:
@@ -96,7 +96,7 @@ class PinPlan:
         # These are backend row hints, not the final shell coordinates.
         # Pulling the core toward a top/bottom edge grows it beyond the
         # locked interface on reimport. place_around uses the actual slots.
-        self.rows = {i: 0 if spec.get("side") in ("top", "bottom") else spec["slot"][1]*IO_CELL_SIZE
+        self.rows = {i: 0 if spec.get("side") in ("top", "bottom") else slot_anchor(spec["slot"][1]) + 3
                      for i, spec in self.specs.items()}
         self.frames = {}
 
@@ -117,7 +117,7 @@ class PinPlan:
         if not self.new:
             return {}
         # Keep new ports outside the core and all existing ports on their side.
-        edges = {"input": (left-cx)//IO_CELL_SIZE, "output": -((cx-right)//IO_CELL_SIZE)}
+        edges = {"input": boundary_slot(left-cx, -1), "output": boundary_slot(right-cx, 1)}
         for spec in proposed.values():
             x = spec["slot"][0]
             edges["input"] = min(edges["input"], x - (spec["direction"] == "output"))
@@ -133,25 +133,26 @@ class PinPlan:
         for spec in self.supplied.values():
             if _group(spec) != "fixed":
                 continue
-            x = spec["slot"][0]*IO_CELL_SIZE
+            x = slot_anchor(spec["slot"][0])
             if spec["direction"] == "input":
                 high = min(high, left-x)
             else:
                 low = max(low, right-x)
-        if low <= high:
-            cx = min(high, max(low, cx))
+        # When the locked shell is tighter than the core, balance the
+        # two edge violations relative to the actual port columns.
+        cx = min(high, max(low, cx)) if low <= high else (low + high) // 2
         # Each elastic column can use three internal cells inside its slot.
         # Search only distinct expansion thresholds, never individual wire paths.
         unit = IO_CELL_SIZE
-        inputs = [s["slot"][0]*unit for s in self.supplied.values() if _group(s) == "input"]
-        outputs = [s["slot"][0]*unit for s in self.supplied.values() if _group(s) == "output"]
+        inputs = [slot_anchor(s["slot"][0]) for s in self.supplied.values() if _group(s) == "input"]
+        outputs = [slot_anchor(s["slot"][0]) for s in self.supplied.values() if _group(s) == "output"]
 
         limit_in = left-max(inputs, default=0)+3
         limit_out = right-min(outputs, default=0)-3
 
         def expansion(origin):
-            dl = max(0, (origin - limit_in + unit-1)//unit) if inputs else 0
-            dr = max(0, (limit_out - origin + unit-1)//unit) if outputs else 0
+            dl = max(0, boundary_slot(max(inputs), 1) - boundary_slot(left + 3 - origin, -1)) if inputs else 0
+            dr = max(0, boundary_slot(right - 3 - origin, 1) - boundary_slot(min(outputs), -1)) if outputs else 0
             return dl, dr
 
         dl = dr = 0
@@ -162,7 +163,7 @@ class PinPlan:
             if inputs:
                 hi = min(hi, limit_in + min(inputs) - LOW)
             if outputs:
-                lo = max(lo, limit_out - (HIGH//unit*unit - max(outputs)))
+                lo = max(lo, limit_out - (slot_anchor(MAX_SLOT) - max(outputs)))
             if lo <= hi:
                 origins = {min(hi, max(lo, cx)), lo, hi}
                 for threshold in ([limit_in] if inputs else []) + ([limit_out] if outputs else []):
@@ -186,7 +187,7 @@ class PinPlan:
             auto = self._auto_slots(cx, left, right, proposed)
             proposed.update(auto)
             slots = {tuple(s["slot"]): i for i, s in proposed.items()}
-            if any(not LOW <= x*IO_CELL_SIZE <= HIGH for x, _ in slots):
+            if any(not MIN_SLOT <= x <= MAX_SLOT for x, _ in slots):
                 continue
             if len(slots) == len(self.specs):
                 try:
@@ -224,7 +225,7 @@ class PinPlan:
         if limits is not None:
             left, right = limits
         if y_origin is not None:
-            cy = y_origin
+            cy = y_origin + 3
         deltas = None
         if self.extended:
             # Use the actual core envelope. Left/right channel reservations
@@ -241,13 +242,13 @@ class PinPlan:
             count, maximum, total = self._cost(dl, dr)
             movement = dict(count=count, maximum=maximum, total=total)
         for (x, y), i in slots.items():
-            px = cx+x*IO_CELL_SIZE
+            px = cx+slot_anchor(x)
             if points and not self.extended:
                 if self.specs[i]["direction"] == "input":
                     px = max(px-3, min(left, px))
                 else:
                     px = min(px+3, max(right, px))
-            positions[i] = (px, cy+y*IO_CELL_SIZE+(row_adjust or {}).get(i, 0))
+            positions[i] = (px, cy+slot_anchor(y)+(row_adjust or {}).get(i, 0))
         self.frames[self._key(positions)] = PinPlacement(
             (-cx, -cy), dl, dr, {self.graph.nodes[i]["label"]: s for i, s in auto.items()},
             movement, deltas)
