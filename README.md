@@ -52,6 +52,15 @@ end
 | `tc_pipeline_depth` | `0` | SRAM 仅允许 0，DRAM 允许 0 到 31 |
 | `tc_little_endian` | `1` | 1 为小端，0 为大端 |
 
+**同步读模式**　同步读数组由用户按内存显式选择。未指定或写成 `sram` 时，`q <= mem[addr]` 综合成异步原生 SRAM 加输出寄存器 `register_word`，读出的数据在下一个上升沿可用；带多级输出寄存器的设计会保留整条寄存器链。需要用 DRAM 时传入可重复的 `--sync-read-memory MEMORY=dram`，例如 `--sync-read-memory main=dram --sync-read-memory scratch=sram`。综合器不会按容量、端口数或成本猜测内存类型，只为用户指定的数组自动识别合法结构并完成转换。
+
+`MEMORY` 是 Verilog/Yosys 数组名；嵌套模块展平后使用 Yosys 中的限定名，保留层次时也可以写成 `MODULE.MEMORY`。指定为 DRAM 后会生成原生 DRAM 类型。若读数据后存在连续、独占、无复位、无读使能的纯寄存器链，转换器把这些寄存器合并进 DRAM 读流水线，自动采用各读口都能吸收的公共深度（最多 31 级），因此一级同步读生成深度 1 的 DRAM，两级流水 `q <= first <= mem[addr]` 生成深度 2 的 DRAM。若没有可吸收的数据寄存器链，例如较新 firtool/CIRCT 把 `SyncReadMem` 降成“读地址和读使能先寄存，再组合读取数组”，或者 Yosys 已将常量地址寄存器折叠，则生成深度 0 的原生 DRAM，并保留外围地址、使能寄存器及输出选择逻辑，逐拍行为不变。存在中间可见抽头等情况时同样只吸收可证明独占的级数。数组自己的底层 `tc_ram_type` / `tc_pipeline_depth` 属性优先于命令行选择。命令行选项同时适用于 `flat`、`preserve` 和 `auto` 层次导出。未指定为 DRAM 的数组继续使用原生 SRAM，包括 Chisel `Mem` 的组合读和未标记的 `SyncReadMem`。
+
+```powershell
+py -m verilog2tc design.v -t top -o out/registered
+py -m verilog2tc design.v -t top -o out/pipelined --sync-read-memory main=dram
+```
+
 **流水线与验证**　Verilog 仿真器忽略这些属性。要保持逐拍等价，请在每个读口后写出与深度相同数量的上升沿寄存器。转换器把连续、独占、无复位和无使能的寄存器合并到 DRAM 内。上例的总读延迟是 3 拍。未匹配到寄存器时，转换器会警告并按属性增加读延迟，此时 `--verify` 仍比较原始 RTL，可能报时序不一致。仅匹配到部分级数时会报错。
 
 **容量和端口**　容量由数组深度乘以每字字节数决定，单个数组不能超过编译主机的物理内存。这个上限不保证游戏运行时有足够的空闲内存。数组从 0 开始，深度为 2 的幂。16、32、64 位数组的下标分别乘以 2、4、8，转换为字节地址。每个 RAM 使用 32 位字节地址，超过 4 GiB 的数组按 4 GiB 分块，高位地址选择对应的 RAM。DRAM 的读块选择信号也延迟相同拍数。

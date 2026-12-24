@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import NamedTuple
 
 WIDTHS = (8, 16, 32, 64)
+SYNC_READ_MODES = ("sram", "dram")
 BANK_BYTES = 1 << 32  # Address pins carry 32-bit byte offsets.
 # A load is two rows tall. A store is three. Ports execute top to bottom.
 LOAD_Y, STORE_Y = -12, -10
@@ -253,6 +254,55 @@ def pipeline_outputs(mapper, name, reads, latency):
     return outputs
 
 
+def infer_pipeline_depth(mapper, reads):
+    """Return the common removable read-register stages, capped at 31.
+
+    A native DRAM has one pipeline depth for every read port.  Only plain,
+    exclusive $dff stages can move into it without exposing an intermediate
+    tap, changing reset behavior, or altering the RTL's total read latency.
+    """
+    if not reads:
+        return 0
+    uses = Counter()
+    for cell in mapper.cells.values():
+        for pin, bits in cell["connections"].items():
+            if cell.get("port_directions", {}).get(pin) == "input":
+                uses.update(bits)
+    for port in mapper.mod["ports"].values():
+        if port["direction"] == "output":
+            uses.update(port["bits"])
+    dffs = {tuple(pair[1]["connections"]["D"]): pair for pair in mapper.seq_cells
+            if pair[1]["type"] == "$dff"}
+    depths = []
+    for _, read in reads:
+        bits = read["connections"]["DATA"]
+        depth = 0
+        for _ in range(31):
+            pair = dffs.get(tuple(bits))
+            if pair is None or any(uses[bit] != 1 for bit in bits):
+                break
+            cell = pair[1]
+            pins = cell["connections"]
+            if mapper.nonzero_init_bits.intersection(pins["Q"]):
+                break
+            if not any(port["direction"] == "input" and port["bits"] == pins["CLK"]
+                       for port in mapper.mod["ports"].values()):
+                break
+            depth += 1
+            bits = pins["Q"]
+        depths.append(depth)
+    return min(depths) if all(depths) else 0
+
+
+def sync_read_mode_for(mapper, name):
+    """Resolve a memory's mode from explicit per-array selection."""
+    overrides = getattr(mapper, "sync_read_overrides", {})
+    for key in (f"{mapper.module_name}.{name}", name):
+        if key in overrides:
+            return overrides[key]
+    return "sram"
+
+
 def memory_ports(mapper):
     """Validate the Yosys proc-level memory cells before mapping their output bits."""
     grouped = defaultdict(lambda: defaultdict(list))
@@ -278,7 +328,8 @@ def memory_ports(mapper):
         require(desc["start_offset"] == 0 and depth > 0 and not depth & (depth-1),
                 "requires zero-based power-of-two depth")
         require(depth * (width//8) <= physical_bytes(), "capacity exceeds host physical memory")
-        config = RamConfig.parse(desc.get("attributes", {}), require)
+        attrs = desc.get("attributes", {})
+        config = RamConfig.parse(attrs, require)
         reads, writes = ports["$memrd"], ports["$memwr"]
         require(reads, "expected at least one read port")
         for _, init in ports["$meminit"]:
@@ -311,6 +362,16 @@ def memory_ports(mapper):
             mapper.clock_bits.update(wr["CLK"])
         for _, port in reads + writes:
             require(len(port["connections"]["DATA"]) == width, "inconsistent data width")
+        effective_sync_read = sync_read_mode_for(mapper, name)
+        if (effective_sync_read == "dram"
+                and not ({"tc_ram_type", "tc_pipeline_depth"} & set(attrs))):
+            inferred_depth = infer_pipeline_depth(mapper, reads)
+            # User selection chooses the memory type. When there is no
+            # absorbable output-register chain (for example firtool's
+            # registered-address read), keep the surrounding registers and
+            # emit native DRAM with pipeline depth zero so cycle behavior is
+            # unchanged.
+            config = RamConfig(1, inferred_depth, config.little)
         outputs = pipeline_outputs(mapper, name, reads, config.latency)
         result.append((name, width, depth, outputs, write_ports, config))
     return result

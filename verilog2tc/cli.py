@@ -19,6 +19,7 @@ from .tc_layout_config import HIERARCHY_MODES, LAYOUT_MODES, LayoutConfig, canon
 from .tc_layout_debug import write_debug
 from .tc_hierarchical import export_auto_hierarchy, export_hierarchy
 from .tc_route import route_and_emit
+from .tc_ram import SYNC_READ_MODES
 from .tc_pin_constraints import MODES, OPTIONS
 from .tc_primitives import DECODER_PIN
 from .tech_map import map_yosys_to_tc
@@ -52,6 +53,7 @@ def compile_verilog_to_tc(
     pin_mode: str | None = None,
     pin_policy: str = "strict",
     measure_player: bool = False,
+    sync_read_overrides: dict[str, str] | None = None,
 ) -> dict:
     if not pins and (pin_mode or pin_policy != "strict"):
         raise ValueError("--pin-mode and --pin-policy require --pins")
@@ -63,6 +65,7 @@ def compile_verilog_to_tc(
         print(f"[2/4] Tech-mapping module '{top}' -> native TC primitives...")
     tc_ir, clock_ports = map_yosys_to_tc(
         yosys_json, top, opt_level=opt_level, field_decode=field_decode,
+        sync_read_overrides=sync_read_overrides,
     )
     kind_counts = Counter(n["kind"] for n in tc_ir.nodes if n["kind"] != DECODER_PIN)
     if verbose:
@@ -213,6 +216,16 @@ def compile_verilog_to_tc(
     return stats
 
 
+def _sync_read_memory(text: str) -> tuple[str, str]:
+    name, separator, mode = text.partition("=")
+    name = name.strip().lstrip("\\")
+    if not separator or not name or mode not in SYNC_READ_MODES:
+        raise argparse.ArgumentTypeError(
+            f"expected MEMORY={{'|'.join(SYNC_READ_MODES)}}, got {text!r}"
+        )
+    return name, mode
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] in ("sim-compare", "sim-report"):
@@ -267,6 +280,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="Share decoder comparisons and validity flags. With -Ofast, jointly optimize FDP and LCM")
     ap.add_argument("--hierarchy", choices=("flat", "preserve", "auto"), default="flat",
                     help="Flatten RTL (default), preserve RTL instances, or package automatic partitions")
+    ap.add_argument("--sync-read-memory", action="append", default=[], type=_sync_read_memory,
+                    metavar="MEMORY=MODE",
+                    help="Select sram (registered read, default) or dram for one synchronous-read "
+                         "array (repeatable); MEMORY is its Verilog/Yosys name, optionally "
+                         "qualified as MODULE.MEMORY")
     ap.add_argument("-c", "--layout-config", help="JSON file with layout and routing settings")
     ap.add_argument("--reserve-tracks", action="store_true",
                     help="Reserve channel tracks for reroute and compact (-l pcl --debug)")
@@ -327,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
             routing_debug=args.routing_debug, export_svg=args.export_svg, debug_dir=args.debug_dir,
             config_metadata=resolved, topology_feedback=topology_feedback, fallback=args.fallback,
             reserve_tracks=args.reserve_tracks, opt_level=args.opt_level, field_decode=args.field_decode,
+            sync_read_overrides=dict(args.sync_read_memory),
             target=args.target, pins=args.pins, export_pins=args.export_pins,
             pin_mode=args.pin_mode, pin_policy=args.pin_policy or "strict",
         )
@@ -357,7 +376,8 @@ def _compile_hierarchy(args, config):
         automatic = args.hierarchy == "auto"
         design, top = run_yosys_to_json(args.verilog, args.top, verbose=not args.quiet, flatten=automatic)
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", top)
-        mapping = dict(opt_level=args.opt_level, field_decode=args.field_decode)
+        mapping = dict(opt_level=args.opt_level, field_decode=args.field_decode,
+                       sync_read_overrides=dict(args.sync_read_memory))
         if automatic:
             reference, clocks = map_yosys_to_tc(design, top, **mapping)
             export = export_auto_hierarchy(reference, clocks, package, name, config,

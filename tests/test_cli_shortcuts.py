@@ -46,6 +46,17 @@ class CommandShortcutsTests(unittest.TestCase):
                                    "--hierarchy", "flat"]), 0)
             self.assertEqual(compile_board.call_args, default)
 
+    def test_sync_read_mode_is_forwarded_to_flat_compiler(self):
+        with patch("verilog2tc.cli.compile_verilog_to_tc") as compile_board:
+            self.assertEqual(main([
+                "test.v", "-o", "out",
+                "--sync-read-memory", "small=sram",
+                "--sync-read-memory", "top.large=dram",
+            ]), 0)
+            self.assertNotIn("sync_read", compile_board.call_args.kwargs)
+            self.assertEqual(compile_board.call_args.kwargs["sync_read_overrides"],
+                             {"small": "sram", "top.large": "dram"})
+
     def test_hierarchy_defaults_to_foundry_component(self):
         design = {"modules": {"top": {
             "ports": {"a": {"direction": "input", "bits": [2]},

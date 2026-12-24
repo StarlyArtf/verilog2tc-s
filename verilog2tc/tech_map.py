@@ -57,7 +57,18 @@ def _is_const_bits(bits: list) -> tuple[bool, int]:
 
 
 class YosysToTCMapper:
-    def __init__(self, module_name: str, mod_def: dict, *, opt_level=2, field_decode=False):
+    def __init__(self, module_name: str, mod_def: dict, *, opt_level=2, field_decode=False,
+                 sync_read_overrides=None):
+        from .tc_ram import SYNC_READ_MODES
+        overrides = {}
+        for name, mode in (sync_read_overrides or {}).items():
+            if not isinstance(name, str) or not name.strip("\\"):
+                raise ValueError("sync_read_overrides requires non-empty memory names")
+            if mode not in SYNC_READ_MODES:
+                raise ValueError(f"sync_read override for {name} must be one of "
+                                 f"{', '.join(SYNC_READ_MODES)}")
+            overrides[name.strip("\\")] = mode
+        self.sync_read_overrides = overrides
         self.field_decode = field_decode
         self.optimizer = TCOptimizer(opt_level, field_decode=field_decode)
         self.module_name = module_name
@@ -2031,10 +2042,11 @@ class YosysToTCMapper:
 def map_yosys_to_tc(
     yosys_json: dict,
     top_module: str,
-    *, opt_level: int | str = 2, field_decode: bool = False,
+    *, opt_level: int | str = 2, field_decode: bool = False, sync_read_overrides=None,
 ) -> tuple[TCNetlist, set[str]]:
     """Convert Yosys JSON top module into a pruned, loop-free TCNetlist + set of stripped clock ports."""
     mod_def = yosys_json["modules"][top_module]
-    mapper = YosysToTCMapper(top_module, mod_def, opt_level=opt_level, field_decode=field_decode)
+    mapper = YosysToTCMapper(top_module, mod_def, opt_level=opt_level,
+                             field_decode=field_decode, sync_read_overrides=sync_read_overrides)
     tc_netlist = mapper.map_module()
     return tc_netlist, mapper.clock_port_names
